@@ -5,13 +5,13 @@ MaiBot 音乐插件，支持搜索点歌、解析音乐链接，发送语音音�
 ## 功能
 
 - **搜索点歌**：通过关键词搜索歌曲，发送可播放的语音音频或音乐卡片
-- **双平台支持**：网易云音乐（163）和QQ音乐（qq）
-- **播放模式切换**：支持语音音频（voice）和音乐卡片（card）两种播放模式，可通过配置切换；card 模式下网易云音乐与QQ音乐均可发送音乐卡片（QQ 音乐卡片由插件自解析直链与元数据并构造）
+- **五平台支持**：网易云音乐、QQ音乐、汽水音乐、B站和酷狗音乐
+- **播放模式切换**：支持语音音频（voice）和音乐卡片 / 原站链接（card）。不同平台的输出和登录要求见下表。
 - **命令触发**：使用 `/点歌` 命令快速点歌，前缀符号可自定义（如 `#点歌`）
 - **LLM 调用**：通过自然语言让 AI 帮你点歌
 - **链接解析**：自动识别消息中的音乐链接，发送语音音频
 - **网易云分享文本**：自动识别 `分享xxx的单曲《歌名》: URL (来自@网易云音乐)` 格式
-- **短链接解析**：自动解析 `163cn.tv` 和 `c6.y.qq.com` 短链接（重定向目标仅限已知音乐域名，防止 SSRF）
+- **短链接解析**：识别网易云、QQ 音乐、汽水、B站和酷狗的单曲短链，逐跳校验平台域名
 - **音乐卡片解析**：自动识别音乐分享卡片（QQ音乐、网易云卡片和小程序），通过 NapCat HTTP API 获取原始消息中的 jumpUrl 精确解析歌曲 ID，回退时搜索歌名
 
 ## 命令
@@ -21,41 +21,61 @@ MaiBot 音乐插件，支持搜索点歌、解析音乐链接，发送语音音�
 | `{pfx}点歌 <歌曲名>` | 使用默认平台点歌 | `/点歌 晴天` |
 | `{pfx}点歌 163 <歌曲名>` | 使用网易云点歌 | `/点歌 163 晴天` |
 | `{pfx}点歌 qq <歌曲名>` | 使用QQ音乐点歌 | `/点歌 qq 晴天` |
+| `{pfx}点歌 汽水 <单曲链接或歌曲名>` | 汽水单曲链接；关键词搜索需要自建 SodaServer | `/点歌 汽水 晴天` |
+| `{pfx}点歌 B站 <关键词或视频链接>` | 搜索 B 站视频，或按视频链接点歌 | `/点歌 B站 古典音乐` |
+| `{pfx}点歌 酷狗 <歌曲名或单曲链接>` | 搜索酷狗，发送原站单曲链接 | `/点歌 酷狗 晴天` |
 | `{pfx}选歌 <序号>` | 选择搜索结果中的歌曲 | `/选歌 1` |
 
 搜索到多首歌曲时会列出选择列表，使用 `{pfx}选歌 <序号>` 选择。只有一首结果时直接发送。若配置 `music.auto_select_first = true`，则多首结果时也跳过选歌阶段，直接发送第一首。
 `{pfx}` 为配置的命令前缀，默认为 `/`，可在配置中修改（如 `#`）。
 
+点歌命令、LLM 工具的 `platform` 参数和 `music.default_platform` 共用平台简写，英文不区分大小写：
+
+| 平台 | 简写 |
+|------|------|
+| 网易云 | `163`、`wy`、`wyy`、`ncm` |
+| QQ音乐 | `qq` |
+| 汽水 | `qs`、`汽` |
+| B站 | `bili`、`b`、`哔哩`、`哔站` |
+| 酷狗 | `kg`、`酷` |
+
+例如 `/点歌 B 古典音乐`、`/点歌 KG 晴天`、`/点歌 QS <单曲链接>`。简写须作为独立参数，与歌曲名之间留空格。
+
 ## LLM 调用
 
-AI 通过 `search_and_play_music` 工具点歌时，会直接播放最佳匹配（不走"列出候选→用户选歌"流程）。默认平台播放失败时自动切换到另一个平台重试，并对候选结果逐首尝试，直到成功播放一首。所有平台都无法播放时，工具返回失败信息，AI 会告知用户，不会重复调用工具。
+AI 通过 `search_and_play_music` 工具点歌时，会逐首尝试并直接发送结果，不走选歌流程。传入 `platform` 可固定平台；不传则先用默认平台，再尝试网易云和 QQ 音乐。发送原站链接与在聊天内播放是不同的结果。
 
 ## 配置
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `plugin.enabled` | `true` | 是否启用插件 |
-| `music.default_platform` | `"163"` | 默认音乐平台：`163`(网易云) 或 `qq`(QQ音乐) |
+| `music.default_platform` | `"163"` | 默认音乐平台：`163`、`qq`、`qishui`、`bilibili`、`kugou` |
 | `music.command_prefix` | `"/"` | 命令前缀符号，如 `/` 或 `#` |
 | `music.auto_parse_url` | `true` | 是否自动解析消息中的音乐链接 |
+| `music.auto_parse_bilibili_url` | `false` | 与 `auto_parse_url` 同时开启时，自动处理 B 站视频链接；显式点歌始终可用 |
 | `music.auto_parse_card` | `true` | 是否自动解析音乐分享卡片（QQ音乐/网易云卡片和小程序） |
 | `music.search_limit` | `5` | 搜索结果数量 |
 | `music.auto_select_first` | `false` | 多首结果时跳过选歌阶段，直接发送第一首 |
-| `music.play_mode` | `"card"` | 播放模式：`voice`(语音音频) 或 `card`(音乐卡片；网易云为平台型卡片，QQ音乐为自定义音乐卡片) |
+| `music.play_mode` | `"card"` | 发送模式：`voice`(语音)、`card`(音乐卡片 / 原站链接) 或 `link_card`(图文跳转卡) |
 | `music.voice_source` | `"local"` | voice 模式的音频来源：`local`(MaiBot 下载到共享缓存) 或 `remote`(NapCat 直接下载远程 URL) |
 | `music.cache_storage_dir` | `"/root/maimai/MaiBot/data/music_cache"` | MaiBot 写入音乐缓存的目录 |
 | `music.cache_napcat_dir` | `"/app/music_cache"` | 同一缓存目录在 NapCat 进程内的可见路径 |
 | `music.cache_max_size_mb` | `1024` | 缓存容量上限，超出后按最久未使用顺序淘汰 |
 | `music.cache_expire_hours` | `24` | 删除超过此时间未使用的缓存 |
 | `music.cache_cleanup_interval_hours` | `24` | 过期缓存清理间隔 |
-| `music.cache_max_file_size_mb` | `50` | 单个 MP3 的下载大小上限 |
-| `music.cache_download_timeout_seconds` | `30` | MaiBot 下载 MP3 的超时时间 |
+| `music.cache_max_file_size_mb` | `50` | 单个音频文件的下载大小上限 |
+| `music.cache_download_timeout_seconds` | `30` | MaiBot 下载音频的超时时间 |
 | `netease.MUSIC_U` | `""` | 网易云 `MUSIC_U`（用于高音质/付费歌曲） |
 | `netease.csrf_token` | `""` | 网易云 `__csrf`（与 MUSIC_U 配对） |
 | `qq.uin` | `""` | QQ音乐 `uin`（登录账号，搜索必需） |
 | `qq.qqmusic_key` | `""` | QQ音乐 `qqmusic_key`（登录凭证，搜索必需；账号权益影响可播放范围） |
-| `napcat.http_url` | `"http://127.0.0.1:9999"` | NapCat HTTP API 地址（用于解析音乐卡片原始数据、直连发送QQ音乐卡片） |
-| `napcat.http_token` | `""` | NapCat 访问令牌（留空则不鉴权） |
+| `qq.card_sign_url` | `""` | QQ 音乐可播卡的可信签名接口完整地址，仅 QQ 音乐的 `card` 模式需要 |
+| `qq.card_sign_token` | `""` | 签名接口 Bearer Token，未启用鉴权可留空 |
+| `napcat.http_url` | `"http://127.0.0.1:9999"` | NapCat 或 SnowLuma 的 OneBot HTTP API 地址，用于读取原始消息、直发卡片 |
+| `napcat.http_token` | `""` | OneBot HTTP 访问令牌（未启用鉴权可留空） |
+| `qishui.search_api_url` | `""` | 自建 SodaServer 基础地址，如 `http://127.0.0.1:16690`；留空时只支持汽水单曲链接 |
+| `qishui.search_api_key` | `""` | 自建搜索服务的 `X-Server-Key`；未启用鉴权可留空 |
 
 ### Cookie 获取方法
 
@@ -71,20 +91,40 @@ AI 通过 `search_and_play_music` 工具点歌时，会直接播放最佳匹配�
 
 `music.play_mode` 控制歌曲以何种形式发送：
 
+| 新增平台 | 关键词搜索 | `card` | `voice` |
+|----------|------------|--------|---------|
+| 汽水音乐 (`qishui`) | 配置自建搜索服务后可用 | 原站单曲链接 | 分享页提供未加密的公开音频时，发送语音；可能只有试听片段 |
+| B站 (`bilibili`) | 匿名搜索视频 | 原站视频链接 | 公开投稿提供 DASH 音轨时，发送指定分 P 的语音 |
+| 酷狗 (`kugou`) | 匿名搜索歌曲 | 原站单曲链接 | 仅发送原站单曲链接，不尝试绕过播放限制 |
+
+汽水单曲链接不依赖自建服务。关键词搜索可使用自行部署并具备搜索能力的 [SodaServer](https://github.com/snowy-yang/SodaServer)，配置其基础地址即可。插件仅调用搜索接口，不调用登录、解密或代理取流接口，也不向公共聚合 API 发送关键词。
+
+汽水和 B 站语音需要 `music.voice_source = "local"`。原站链接不是 QQ 音乐卡片，也不表示歌曲已在聊天内播放。
+
+网易云和 QQ 音乐的语音与音乐卡片模式：
+
 | 模式 | 说明 |
 |------|------|
 | `voice` | 插件获取音频 URL。默认由 MaiBot 下载 MP3 到共享缓存，NapCat 读取本地文件并上传为语音消息 |
-| `card` | 网易云音乐：通过 NapCat 平台型 music 段（type=163 + id）发送，NapCat 负责解析音频和卡片展示。QQ音乐：插件自解析歌曲标题、歌手、封面与可播放直链（musicu.fcg），把 url/audio/title/image/content 拼成自定义音乐卡片 CQ 码，**直连 `napcat.http_url` 的 `/send_group_msg`（群聊）或 `/send_private_msg`（私聊）发送**，绕开 MaiBot 适配器对 music 段的改写；直连不可用时回退为自定义 music 段（type=custom）走适配器。卡片均可点击播放 |
+| `card` | 网易云仍发送 `music` 段（`type=163` 和歌曲 ID），由协议端处理。QQ 音乐由插件解析歌曲和可播放直链，请求签名接口生成 Ark，再通过 OneBot HTTP 直发 `json` 段。NapCat 或 SnowLuma 不参与 QQ 音乐卡的签名。 |
 
-> **QQ 音乐卡片说明**：`/点歌 qq` 搜索仍须配置有效的 `qq.uin` 与 `qqmusic_key`（登录态失效需重新获取）；歌曲详情与直链解析匿名即可（已配置时享受账号权益）。直链优先 m4a、失败回退 mp3，发送前 HEAD 校验；受版权/VIP 限制或直链失效时，自动降级发送可点击跳转的音乐卡片。
->
-> QQ 音乐卡片由插件从 Runner 侧直连 NapCat HTTP API 发送，**不会写入 MaiBot 的聊天历史**（仅记录日志），且要求 `napcat.http_url` 指向机器人所在的 NapCat、`napcat.http_token` 与 NapCat 配置一致。
+#### QQ 音乐可播卡
 
-card 模式依赖 NapCat 适配器（已支持 `music` 出站段；网易云走平台型、QQ 音乐走 `type=custom`），不会下载或创建本地音乐缓存。
+1. 设置 `music.play_mode = "card"`，并在 `[qq]` 中填写 `card_sign_url`。插件不内置公共签名地址；已有兼容接口可以把其完整地址填到这里，无需修改协议端的 `musicSignUrl`。
+2. 签名接口应接受 `POST` JSON：`type = "custom"`，以及 `url`、`audio`、`title`、`image`、`singer`。返回带 `config.token` 的完整 Ark JSON（允许 JSON 字符串形式）。只使用可信接口，因为它会收到歌曲播放直链；插件不会把 QQ 音乐 Cookie 或 OneBot Token 交给签名接口。
+3. `napcat.http_url` 和 `napcat.http_token` 指向当前 QQ 账号的 OneBot HTTP 服务。插件通过 `/send_group_msg` 或 `/send_private_msg` 原样转发签好的 Ark，不回退到 `music` 段，也不写入 MaiBot 聊天历史。
+
+QQ 音乐搜索仍须配置有效的 `qq.uin` 和 `qq.qqmusic_key`。播放直链优先 m4a，其次 mp3，发送前校验可用性。没有可用直链、签名失败或发送失败时会报错；只需要点击跳转时可选 `link_card`。`card` 模式不下载、不创建本地音乐缓存。
+
+#### 图文跳转卡
+
+设置 `music.play_mode = "link_card"` 后，网易云、QQ 音乐、汽水、B 站和酷狗均发送图文跳转卡，点击打开原站，不能在 QQ 内直接播放。QQ 搜索结果带专辑标识时，卡片会带上专辑封面。
+
+插件构造 OneBot `json` 消息段，直接通过 `napcat.http_url` 发送，不使用 `music` 段、音乐卡片签名服务或音频缓存。该地址必须指向当前 QQ 账号所在的 NapCat 或 SnowLuma 的 **OneBot HTTP 服务**，并填写对应 `napcat.http_token`。直发消息不写入 MaiBot 聊天历史。此模式只改变发送方式，各平台的搜索和授权要求不变。
 
 ### Voice 本地缓存
 
-`music.play_mode = "voice"` 且 `music.voice_source = "local"` 时，MaiBot 会先下载真实 MP3 到 `cache_storage_dir`，再将 `cache_napcat_dir` 下的对应路径发送给 NapCat。缓存命中会刷新使用时间；缓存超过 1GB 时立即按最久未使用顺序淘汰，并每 24 小时清理超过 24 小时未使用的文件。
+`music.play_mode = "voice"` 且 `music.voice_source = "local"` 时，MaiBot 会先下载音频到 `cache_storage_dir`（网易云和 QQ 音乐为 MP3，汽水和 B 站为 M4A），再将 `cache_napcat_dir` 下的对应路径发送给 NapCat。请使用插件专用缓存目录。缓存命中会刷新使用时间；默认容量 1GB、有效期 24 小时。
 
 MaiBot 和 NapCat 必须能读取同一份缓存文件：
 
@@ -128,6 +168,12 @@ volumes:
 - `https://i.y.qq.com/v8/playsong.html?songmid=001ABC`（卡片 jumpUrl）
 - `https://c6.y.qq.com/base/fcgi-bin/u?__=xxx`（短链接，自动解析）
 
+### 汽水音乐、B站、酷狗音乐
+- 汽水：`https://www.qishui.com/share/track?track_id=123456`、`music.douyin.com/qishui/share/track` 及汽水单曲短链（`qishui.douyin.com/s/…`）。
+- B站：`https://www.bilibili.com/video/BV1GJ411x7h7/`、`av` 视频号链接和 `b23.tv` 视频短链。支持 `?p=2` 等分 P 参数。
+- 酷狗：`kugou.com/song/…`、`m.kugou.com/share/song.html` 中含歌曲 hash 的链接及能跳转到单曲页的酷狗短链。
+- 歌单、专辑、直播和汽水 UGC 视频链接不是单曲，不会被作为歌曲解析。
+
 ## 安装
 
 1. 将插件目录放入 `plugins/maibot-music/`
@@ -152,12 +198,7 @@ volumes:
 
 ### 短链接解析
 
-插件对 `163cn.tv` 和 `c6.y.qq.com` 短链接发起 HTTP 请求以解析重定向目标。为防止 SSRF，重定向目标仅允许以下已知音乐服务域名：
-
-- `music.163.com` / `y.music.163.com`（网易云音乐）
-- `y.qq.com` / `i.y.qq.com` / `c6.y.qq.com`（QQ音乐）
-
-重定向到白名单外域名的短链将被拒绝，并在日志中记录警告。
+解析短链使用不含平台登录凭据的直连客户端。首个请求及后续每次跳转必须属于该平台的已知主机，不会跟随跨平台或非白名单跳转。B站和汽水音轨也只从各自允许的 HTTPS CDN 下载。
 
 ### NapCat 数据访问
 

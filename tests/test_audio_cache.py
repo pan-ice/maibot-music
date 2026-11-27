@@ -1,26 +1,18 @@
 from __future__ import annotations
 
-import asyncio
-import importlib.util
-import os
-import sys
-import time
 from pathlib import Path
 
+import asyncio
+import os
+import time
+
+from maibot_music_test_target.audio_cache import AudioCacheError, MusicAudioCache
 import httpx
 import pytest
 
-_MODULE_PATH = Path(__file__).parents[1] / "audio_cache.py"
-_SPEC = importlib.util.spec_from_file_location("maibot_music_audio_cache", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _MODULE
-_SPEC.loader.exec_module(_MODULE)
-AudioCacheError = _MODULE.AudioCacheError
-MusicAudioCache = _MODULE.MusicAudioCache
-
 _MP3_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413
 _MP3_DATA = _MP3_FRAME * 2
+_M4A_DATA = b"\x00\x00\x00\x14ftypM4A \x00\x00\x00\x00isom" + b"\x00\x00\x00\x0cmdatmp4a"
 
 
 def _build_cache(tmp_path: Path, handler: httpx.MockTransport, **kwargs: int) -> MusicAudioCache:
@@ -34,6 +26,41 @@ def _build_cache(tmp_path: Path, handler: httpx.MockTransport, **kwargs: int) ->
         download_timeout_seconds=10,
         client=client,
     )
+
+
+@pytest.mark.asyncio
+async def test_caches_public_bilibili_audio_as_m4a(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Referer"] == "https://www.bilibili.com/video/BV1GJ411x7h7/?p=2"
+        assert request.headers["Range"] == "bytes=0-"
+        if request.url.path == "/audio.m4s":
+            return httpx.Response(302, headers={"location": "https://edge.bilivideo.cn/full.m4s"})
+        assert request.url.host == "edge.bilivideo.cn"
+        headers = {"content-type": "video/mp4", "content-range": f"bytes 0-{len(_M4A_DATA) - 1}/{len(_M4A_DATA)}"}
+        return httpx.Response(206, headers=headers, content=_M4A_DATA)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
+                                max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
+        path = await cache.get_or_download("bilibili", "BV1GJ411x7h7:2", "https://cdn.bilivideo.com/audio.m4s")
+        assert path.suffix == ".m4a"
+        assert path.read_bytes() == _M4A_DATA
+        assert cache.napcat_path(path) == "/shared/bilibili_BV1GJ411x7h7_2.m4a"
+        await cache.release(path)
+
+
+@pytest.mark.asyncio
+async def test_public_audio_redirect_must_remain_on_platform_cdn(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "cdn.douyinvod.com"
+        return httpx.Response(302, headers={"location": "https://example.invalid/a.m4a"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
+                                max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
+        with pytest.raises(AudioCacheError, match="公开 CDN"):
+            await cache.get_or_download("qishui", "123", "https://cdn.douyinvod.com/a.m4a")
+        assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio

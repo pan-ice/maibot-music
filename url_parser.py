@@ -2,87 +2,160 @@
 
 from __future__ import annotations
 
+from typing import List, Tuple
+from urllib.parse import SplitResult, parse_qs, urlsplit
+
 import re
 
 
-def parse_music_url(text: str) -> tuple[str, str] | None:
-    """从文本中解析音乐 URL，提取平台和歌曲 ID。
+_PAGE_HOSTS = {
+    "163": frozenset({"music.163.com", "y.music.163.com"}),
+    "qq": frozenset({"y.qq.com", "i.y.qq.com"}),
+    "qishui": frozenset({"qishui.com", "www.qishui.com", "music.douyin.com", "qishui.douyin.com"}),
+    "bilibili": frozenset({"bilibili.com", "www.bilibili.com", "m.bilibili.com"}),
+    "kugou": frozenset({"kugou.com", "www.kugou.com", "m.kugou.com"}),
+}
+_SHORT_HOSTS = {
+    "163": frozenset({"163cn.tv"}),
+    "qq": frozenset({"c6.y.qq.com"}),
+    "qishui": frozenset({"qishui.douyin.com", "qishui.com", "www.qishui.com"}),
+    "bilibili": frozenset({"b23.tv", "bili2233.cn"}),
+    "kugou": frozenset({"t1.kugou.com", "t3.kugou.com", "t5.kugou.com"}),
+}
+_AUDIO_DOMAINS = {
+    "bilibili": ("bilivideo.com", "bilivideo.cn"),
+    "qishui": ("douyinvod.com", "qishui.com"),
+}
+_BILI_VIDEO = r"(?:BV[A-Za-z0-9]{10}|av[0-9]+)"
+_KUGOU_HASH = r"[A-Fa-f0-9]{32}"
+QQ_SONG_PAGE_TEMPLATE = "https://y.qq.com/n/ryqq/songDetail/{song_id}"
 
-    支持的 URL 格式：
-        - 网易云: music.163.com/#/song?id=xxx
-        - 网易云: music.163.com/song?id=xxx
-        - 网易云: music.163.com/m/song?id=xxx
-        - 网易云: y.music.163.com/m/song?id=xxx（卡片 jumpUrl）
-        - 网易云: 163cn.tv/xxx（短链接，需重定向解析）
-        - QQ音乐: y.qq.com/n/ryqq/songDetail/xxx
-        - QQ音乐: y.qq.com/n/m/detail/song/xxx
-        - QQ音乐: i.y.qq.com/v8/playsong.html?songmid=xxx（卡片 jumpUrl）
-        - QQ音乐: c6.y.qq.com/base/fcgi-bin/u?__=xxx（短链接，需重定向解析）
 
-    Args:
-        text: 包含 URL 的文本。
-
-    Returns:
-        (platform, song_id) 元组，未匹配返回 None。
-        对于网易云短链接，返回 ("163_short", 短链ID)，需要调用方做重定向解析。
-        对于QQ音乐短链接，返回 ("qq_short", 短链ID)，需要调用方做重定向解析。
-    """
-    if not text:
+def split_http_url(url: str) -> SplitResult | None:
+    """解析无用户信息、无非标准端口的 HTTP(S) 地址。"""
+    if url.lower().startswith("www."):
+        url = "https://" + url
+    if not url or any(char.isspace() or char == "\\" for char in url):
         return None
-
-    # 网易云音乐 — 标准 song?id= 格式（含 y.music.163.com 卡片 jumpUrl）
-    netease_match = re.search(
-        r"(?:y\.)?music\.163\.com/(?:#/)?(?:m/)?song\?id=(\d+)",
-        text,
-    )
-    if netease_match:
-        return ("163", netease_match.group(1))
-
-    # 网易云音乐短链接 — 163cn.tv/xxx 或 163cn.tv/a/xxx（需重定向解析）
-    # 匹配整个路径部分作为短链 ID（包括中间的 /a/ 等路径段）
-    netease_short_match = re.search(
-        r"163cn\.tv/([A-Za-z0-9]+(?:/[A-Za-z0-9]+)*)",
-        text,
-    )
-    if netease_short_match:
-        return ("163_short", netease_short_match.group(1))
-
-    # QQ音乐短链接 — c6.y.qq.com/base/fcgi-bin/u?__=xxx（需重定向解析）
-    qq_short_match = re.search(
-        r"c\d+\.y\.qq\.com/base/fcgi-bin/u\?__=([A-Za-z0-9+/=_-]+)",
-        text,
-    )
-    if qq_short_match:
-        return ("qq_short", qq_short_match.group(1))
-
-    # QQ音乐 — i.y.qq.com/v8/playsong.html?songmid=xxx（卡片 jumpUrl）
-    qq_playsong_match = re.search(
-        r"y\.qq\.com/v8/playsong\.html\?[^\s]*?songmid=([A-Za-z0-9]+)",
-        text,
-    )
-    if qq_playsong_match:
-        return ("qq", qq_playsong_match.group(1))
-
-    # QQ音乐 — songDetail/xxx 格式
-    qq_match = re.search(
-        r"y\.qq\.com/n/(?:ryqq/)?songDetail/([A-Za-z0-9]+)",
-        text,
-    )
-    if qq_match:
-        return ("qq", qq_match.group(1))
-
-    # QQ音乐 — detail/song/xxx 格式
-    qq_match2 = re.search(
-        r"y\.qq\.com/n/m/detail/song/([A-Za-z0-9]+)",
-        text,
-    )
-    if qq_match2:
-        return ("qq", qq_match2.group(1))
-
+    try:
+        parts = urlsplit(url)
+        standard_port = {"http": 80, "https": 443}.get(parts.scheme)
+        if standard_port and parts.hostname and parts.username is None and parts.port in (None, standard_port):
+            return parts
+    except ValueError:
+        return None
     return None
 
 
-def extract_urls(text: str) -> list[str]:
+def is_platform_page(url: str, platform: str) -> bool:
+    """校验链接属于所选平台的分享页或短链主机。"""
+    parts = split_http_url(url)
+    return bool(parts and (parts.hostname in _PAGE_HOSTS[platform] or _is_short_host(parts.hostname, platform)))
+
+
+def _is_short_host(host: str | None, platform: str) -> bool:
+    if platform == "qq" and host is not None:
+        return re.fullmatch(r"c[0-9]+\.y\.qq\.com", host) is not None
+    return host in _SHORT_HOSTS[platform]
+
+
+def is_public_audio_url(url: str, platform: str) -> bool:
+    """仅允许从对应平台的 HTTPS 音频 CDN 取流。"""
+    parts = split_http_url(url)
+    if parts is None or parts.scheme != "https" or parts.hostname is None:
+        return False
+    return any(parts.hostname == domain or parts.hostname.endswith(f".{domain}") for domain in _AUDIO_DOMAINS[platform])
+
+
+def parse_music_url(url: str) -> Tuple[str, str] | None:
+    """提取平台和歌曲 ID；短链返回以 ``_short`` 结尾的平台标识。"""
+    parts = split_http_url(url)
+    if parts is None:
+        return None
+
+    host, path = parts.hostname, parts.path.rstrip("/")
+    query = parse_qs(parts.query)
+    if host in _PAGE_HOSTS["163"]:
+        route = urlsplit(parts.fragment) if re.match(r"^/(?:m/)?song/?\?", parts.fragment) else parts
+        song_id = parse_qs(route.query).get("id", [""])[0]
+        if route.path.rstrip("/") in {"/song", "/m/song"} and re.fullmatch(r"[0-9]+", song_id):
+            return "163", song_id
+    elif host in _PAGE_HOSTS["qq"]:
+        detail = re.fullmatch(r"/n/(?:(?:ryqq/)?songDetail|m/detail/song)/([A-Za-z0-9]+)", path)
+        if detail:
+            return "qq", detail.group(1)
+        song_mid = query.get("songmid", [""])[0]
+        if path == "/v8/playsong.html" and re.fullmatch(r"[A-Za-z0-9]+", song_mid):
+            return "qq", song_mid
+    elif host in _PAGE_HOSTS["qishui"]:
+        track = re.fullmatch(r"/track/([0-9]+)", path)
+        if track:
+            return "qishui", track.group(1)
+        track_id = query.get("track_id", [""])[0]
+        if path in {"/share/track", "/qishui/share/track"} and re.fullmatch(r"[0-9]+", track_id):
+            return "qishui", track_id
+    elif host in _PAGE_HOSTS["bilibili"]:
+        video = re.fullmatch(rf"/video/({_BILI_VIDEO})", path)
+        page = query.get("p", ["1"])[0]
+        if video and re.fullmatch(r"[1-9][0-9]{0,4}", page):
+            video_id = video.group(1)
+            return "bilibili", video_id if page == "1" else f"{video_id}:{page}"
+    elif host in _PAGE_HOSTS["kugou"]:
+        slug = re.fullmatch(r"/(song|mixsong)/([A-Za-z0-9]+)\.html", path)
+        if slug:
+            kind = "slug" if slug.group(1) == "song" else "mixsong"
+            return "kugou", f"{kind}:{slug.group(2)}"
+        if path in {"/song", "/share/song.html"}:
+            fields = {name.lower(): values[0] for name, values in {**query, **parse_qs(parts.fragment)}.items()}
+            audio_hash = fields.get("hash", "")
+            album_id = fields.get("album_id", fields.get("albumid", "0"))
+            if re.fullmatch(_KUGOU_HASH, audio_hash) and re.fullmatch(r"[0-9]+", album_id):
+                return "kugou", f"{audio_hash.upper()}:{album_id}"
+
+    if host in _SHORT_HOSTS["163"] and re.fullmatch(r"/[A-Za-z0-9]+(?:/[A-Za-z0-9]+)*", path):
+        return "163_short", path[1:]
+    if _is_short_host(host, "qq") and path == "/base/fcgi-bin/u":
+        share = parse_qs(parts.query.replace("+", "%2B")).get("__", [""])[0]
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]+", share):
+            return "qq_short", share
+    if host in _SHORT_HOSTS["qishui"] and re.fullmatch(r"/s/[A-Za-z0-9]+", path):
+        return "qishui_short", path.rsplit("/", 1)[1]
+    for platform in ("bilibili", "kugou"):
+        if host in _SHORT_HOSTS[platform] and re.fullmatch(r"/[A-Za-z0-9_-]+", path):
+            return f"{platform}_short", path[1:]
+    return None
+
+
+def public_song_page(platform: str, song_id: str) -> str | None:
+    """从歌曲标识生成不含分享者或追踪参数的原站链接。"""
+    if platform == "163" and re.fullmatch(r"[0-9]+", song_id):
+        return f"https://music.163.com/song?id={song_id}"
+    if platform == "qq" and re.fullmatch(r"[A-Za-z0-9]+", song_id):
+        return QQ_SONG_PAGE_TEMPLATE.format(song_id=song_id)
+    if platform == "qishui" and re.fullmatch(r"[0-9]+", song_id):
+        return f"https://www.qishui.com/share/track?track_id={song_id}"
+    if platform == "bilibili":
+        video_id, _, page = song_id.partition(":")
+        if re.fullmatch(_BILI_VIDEO, video_id) and (not page or re.fullmatch(r"[1-9][0-9]{0,4}", page)):
+            return f"https://www.bilibili.com/video/{video_id}/" + (f"?p={page}" if page else "")
+    if platform == "kugou":
+        key, _, identifier = song_id.partition(":")
+        if key in {"slug", "mixsong"} and re.fullmatch(r"[A-Za-z0-9]+", identifier):
+            route = "song" if key == "slug" else "mixsong"
+            return f"https://www.kugou.com/{route}/{identifier}.html"
+        if re.fullmatch(_KUGOU_HASH, key) and re.fullmatch(r"[0-9]+", identifier):
+            return f"https://www.kugou.com/song/#hash={key}&album_id={identifier}"
+    return None
+
+
+def qq_album_cover_url(album_mid: str) -> str:
+    """从 QQ 音乐的专辑标识生成官方封面地址。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", album_mid):
+        return ""
+    return f"https://y.qq.com/music/photo_new/T002R300x300M000{album_mid}.jpg?max_age=2592000"
+
+
+def extract_urls(text: str) -> List[str]:
     """从文本中提取所有 URL。
 
     自动去除 URL 尾部附带的标点符号（中英文句号、逗号、右括号等）。
@@ -99,8 +172,8 @@ def extract_urls(text: str) -> list[str]:
     )
     raw_urls = url_pattern.findall(text)
     # 去除 URL 尾部附带的标点符号（逐个从尾部移除，避免误删合法字符）
-    _TRAILING_PUNCTS = frozenset("。，、！？；：""''））》」』,;!?")
-    cleaned: list[str] = []
+    _TRAILING_PUNCTS = frozenset("。，、！？；：'））》」』,;!?).]")
+    cleaned: List[str] = []
     for url in raw_urls:
         while url and url[-1] in _TRAILING_PUNCTS:
             url = url[:-1]

@@ -2,45 +2,35 @@
 
 from __future__ import annotations
 
+from typing import Any, Dict, Literal, Tuple
+
 import asyncio
 import json
 import re
 import time
-from typing import Any, Literal
 
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
 
 from .audio_cache import AudioCacheError, MusicAudioCache
 from .error_log import PluginErrorLog
-from .music_api import MusicAPIResponseError, MusicSearchClient, SongInfo
-from .url_parser import extract_urls, parse_music_card_text, parse_music_url
+from .music_api import MusicSearchClient
+from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
+from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, PUBLIC_PLATFORMS, normalize_platform
+from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page, qq_album_cover_url
 
 
-# ===== QQ 音乐卡片直连 NapCat（绕过 MaiBot 适配器） =====
-
-# CQ 转义规则：url/audio 值内的 & = 原样保留，
-# 仅对展示文本（title/content）按 OneBot 规范转义 & , [ ]
-_CQ_TEXT_ESCAPES = {"&": "&amp;", ",": "&#44;", "[": "&#91;", "]": "&#93;"}
-
-
-def _cq_escape_text(value: str) -> str:
-    """按 OneBot 规范转义自定义音乐卡片的展示文本。"""
-    return "".join(_CQ_TEXT_ESCAPES.get(char, char) for char in value)
-
-
-def _build_qq_music_card_cq(payload: dict[str, str]) -> str:
-    """把 qq_music_card 的字段拼成 NapCat 可识别的自定义音乐卡片 CQ 码。
-
-    audio 为空时省略 audio 参数，生成可点击跳转的卡片。
-    """
-    parts = ["[CQ:music,type=custom", "url=" + payload["url"]]
-    if payload.get("audio"):
-        parts.append("audio=" + payload["audio"])
-    parts.append("title=" + _cq_escape_text(payload["title"]))
-    parts.append("image=" + payload["image"])
-    parts.append("content=" + _cq_escape_text(payload["content"]))
-    return ",".join(parts) + "]"
+def _build_link_card_segment(song: SongInfo, url: str) -> Dict[str, Any]:
+    platform_name = PLATFORM_NAMES[song.platform]
+    title = song.name.strip() or f"{platform_name}分享"
+    news = {
+        "title": title,
+        "desc": " · ".join(part for part in (song.artists, song.album) if part) or platform_name,
+        "jumpUrl": url,
+        "preview": qq_album_cover_url(song.album_mid) if song.platform == "qq" else "",
+    }
+    card = {"app": "com.tencent.structmsg", "view": "news", "prompt": title, "meta": {"news": news}}
+    return {"type": "json", "data": {"data": json.dumps(card, ensure_ascii=False)}}
 
 
 # ===== 配置模型 =====
@@ -54,7 +44,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.4.7", description="配置版本")
+    config_version: str = Field(default="1.7.0", description="配置版本")
 
 
 class MusicConfig(PluginConfigBase):
@@ -66,19 +56,20 @@ class MusicConfig(PluginConfigBase):
 
     default_platform: str = Field(
         default="163",
-        description="默认音乐平台: 163(网易云) 或 qq(QQ音乐)",
+        description="默认音乐平台: 163、qq、qishui(汽水)、bilibili(B站)、kugou(酷狗)",
     )
     command_prefix: str = Field(default="/", description="命令前缀符号，如 / 或 #")
     auto_parse_url: bool = Field(default=True, description="是否自动解析音乐链接")
+    auto_parse_bilibili_url: bool = Field(default=False, description="是否自动处理聊天中的 B 站视频链接")
     auto_parse_card: bool = Field(default=True, description="是否自动解析音乐卡片")
     search_limit: int = Field(default=5, description="搜索结果数量")
     auto_select_first: bool = Field(
         default=False,
         description="搜索到多首歌曲时是否跳过选歌阶段，直接发送第一首",
     )
-    play_mode: Literal["voice", "card"] = Field(
+    play_mode: Literal["voice", "card", "link_card"] = Field(
         default="card",
-        description="播放模式: voice(语音音频) 或 card(音乐卡片)",
+        description="发送模式: voice(语音)、card(音乐卡片 / 原站链接)、link_card(图文跳转卡)",
     )
     voice_source: Literal["local", "remote"] = Field(
         default="local",
@@ -131,23 +122,36 @@ class QQMusicConfig(PluginConfigBase):
         default="",
         description="qqmusic_key — QQ音乐登录凭证，搜索必需，账号权益影响可播放范围",
     )
+    card_sign_url: str = Field(default="", description="QQ 音乐可播卡的可信签名接口完整地址，仅 card 模式使用")
+    card_sign_token: str = Field(default="", description="签名接口 Bearer Token，未启用鉴权可留空")
 
 
 class NapCatConfig(PluginConfigBase):
-    """NapCat HTTP API 配置（解析音乐卡片原始数据、直连发送QQ音乐卡片）。"""
+    """OneBot HTTP API 配置，用于读取消息原始数据及直连发送卡片。"""
 
-    __ui_label__ = "NapCat"
+    __ui_label__ = "OneBot HTTP"
     __ui_icon__ = "server"
     __ui_order__ = 4
 
     http_url: str = Field(
         default="http://127.0.0.1:9999",
-        description="NapCat HTTP API 地址（如 http://127.0.0.1:9999）",
+        description="NapCat 或 SnowLuma 的 OneBot HTTP API 地址（如 http://127.0.0.1:9999）",
     )
     http_token: str = Field(
         default="",
-        description="NapCat HTTP API 访问令牌（留空则不鉴权）",
+        description="OneBot HTTP API 访问令牌（未启用鉴权可留空）",
     )
+
+
+class QishuiConfig(PluginConfigBase):
+    """汽水音乐自建搜索接口配置。"""
+
+    __ui_label__ = "汽水音乐"
+    __ui_icon__ = "music"
+    __ui_order__ = 5
+
+    search_api_url: str = Field(default="", description="自建 SodaServer 基础地址，留空时只支持单曲链接")
+    search_api_key: str = Field(default="", description="SodaServer X-Server-Key，未启用鉴权可留空")
 
 
 class MusicPluginConfig(PluginConfigBase):
@@ -158,6 +162,7 @@ class MusicPluginConfig(PluginConfigBase):
     netease: NeteaseConfig = Field(default_factory=NeteaseConfig)
     qq: QQMusicConfig = Field(default_factory=QQMusicConfig)
     napcat: NapCatConfig = Field(default_factory=NapCatConfig)
+    qishui: QishuiConfig = Field(default_factory=QishuiConfig)
 
 
 # ===== 待选状态 =====
@@ -186,7 +191,7 @@ class MusicPlugin(MaiBotPlugin):
         # key: stream_id（等于消息的 session_id）, value: (结果列表, 平台, 创建时间戳)
         self._pending_choices: dict[str, tuple[list[SongInfo], str, float]] = {}
         self._pending_lock = asyncio.Lock()
-        # QQ 直连 NapCat 的目标缓存: stream_id -> {"group_id": ...} 或 {"user_id": ...}
+        # QQ 直连 OneBot 的目标缓存: stream_id -> {"group_id": ...} 或 {"user_id": ...}
         self._qq_direct_targets: dict[str, dict[str, str]] = {}
 
     def _clean_expired_pending(self) -> None:
@@ -216,6 +221,10 @@ class MusicPlugin(MaiBotPlugin):
                 qq_cookie=qq_cookie,
                 napcat_url=self.config.napcat.http_url,
                 napcat_token=self.config.napcat.http_token,
+                qishui_search_url=self.config.qishui.search_api_url,
+                qishui_search_key=self.config.qishui.search_api_key,
+                qq_card_sign_url=self.config.qq.card_sign_url,
+                qq_card_sign_token=self.config.qq.card_sign_token,
             )
         return self._api
 
@@ -304,17 +313,9 @@ class MusicPlugin(MaiBotPlugin):
             platform: 传入的平台标识。
 
         Returns:
-            有效的平台标识 ("163" 或 "qq")。
+            有效的平台标识。
         """
-        p = platform.strip().lower()
-        if p in ("163", "qq"):
-            return p
-        if p in ("网易", "netease", "网易云音乐"):
-            return "163"
-        if p in ("qq音乐", "qqmusic"):
-            return "qq"
-        default = self.config.music.default_platform.strip().lower()
-        return default if default in ("163", "qq") else "163"
+        return normalize_platform(platform) or normalize_platform(self.config.music.default_platform) or "163"
 
     def _format_results(self, results: list[SongInfo]) -> str:
         """将搜索结果格式化为供用户选择的文本。
@@ -338,9 +339,8 @@ class MusicPlugin(MaiBotPlugin):
 
         网易云音乐：通过 NapCat 平台型 music 段发送，只需 song_id，
         NapCat 负责从网易云拉取音频和卡片展示信息。
-        QQ音乐：插件自解析歌曲详情与可播放直链（musicu.fcg，优先 m4a、
-        回退 mp3，HEAD 校验），发送包含 url/audio/title/image/content 的
-        自定义 music 段（type=custom），不依赖 NapCat 对 QQ 歌曲 ID 的内部解析。
+        QQ音乐：插件解析元数据和可播放直链，向配置的签名接口获取 Ark，
+        再通过 OneBot HTTP 原样发送 json 段。
 
         Args:
             song: SongInfo 对象。
@@ -350,9 +350,9 @@ class MusicPlugin(MaiBotPlugin):
         Returns:
             是否成功发送卡片。
         """
+        if song.platform == "qq":
+            return await self._send_qq_music_card(song, stream_id, silent=silent)
         try:
-            if song.platform == "qq":
-                return await self._send_qq_music_card(song, stream_id, silent=silent)
             sent = await self.ctx.send.custom(
                 "music",
                 {"type": song.platform, "id": song.song_id},
@@ -373,92 +373,27 @@ class MusicPlugin(MaiBotPlugin):
         return False
 
     async def _send_qq_music_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        """发送可播放的 QQ 音乐自定义卡片（元数据与直链由插件自解析）。
-
-        优先直连 NapCat HTTP API 发送（Plan B，绕过 MaiBot 适配器对 music
-        段的改写）：把 url/audio/title/image/content 拼成自定义音乐卡片
-        CQ 码发给 /send_group_msg 或 /send_private_msg。直连不可用（未配置
-        NapCat 地址/无法解析目标/请求失败）时回退到自定义 music 段
-        （type=custom）走 MaiBot 适配器。
-
-        Returns:
-            是否成功发送卡片。
-        """
-        api = self._get_api()
+        """通过 OneBot HTTP 直发已签名的 QQ 音乐 Ark。"""
         try:
-            payload = await api.qq_music_card(song)
-        except Exception:
-            self.ctx.logger.exception("解析QQ音乐卡片失败: %s %s", song.platform, song.song_id)
+            if not self.config.napcat.http_url.strip():
+                raise MusicPlatformUnavailable("QQ 音乐可播卡需要配置 [napcat].http_url。")
+            target = await self._resolve_qq_direct_target(stream_id)
+            if target is None:
+                raise MusicPlatformUnavailable("没有找到当前会话的 QQ 发送目标。")
+
+            api = self._get_api()
+            ark = await api.signed_qq_music_card(song)
+            message = [{"type": "json", "data": {"data": ark}}]
+            sent, _ = await api.napcat_send_message(message, **target)
+            if not sent:
+                raise MusicAPIResponseError("OneBot 未确认发送成功，请检查 OneBot HTTP 配置和日志。")
+        except MusicAPIResponseError as exc:
+            self.ctx.logger.warning("QQ 音乐可播卡发送失败: song_id=%s: %s", song.song_id, exc)
             if not silent:
-                await self.ctx.send.text(self._qq_card_fallback_text(song), stream_id)
+                await self.ctx.send.text(f"QQ 音乐可播卡发送失败：{exc}", stream_id)
             return False
 
-        if payload is None:
-            self.ctx.logger.warning(
-                "QQ音乐卡片信息不足，无法构卡: %s %s",
-                song.platform,
-                song.song_id,
-            )
-            if not silent:
-                await self.ctx.send.text(self._qq_card_fallback_text(song), stream_id)
-            return False
-
-        # audio 为空表示直链不可用，此时生成的卡片不带 audio（跳转卡）
-        jump_card = not payload.get("audio")
-
-        # 1. 优先直连 NapCat 发送自定义音乐卡片
-        target = await self._resolve_qq_direct_target(stream_id)
-        if target is not None:
-            cq_message = _build_qq_music_card_cq(payload)
-            try:
-                direct_ok, _ = await api.napcat_send_message(cq_message, **target)
-            except Exception:
-                self.ctx.logger.exception(
-                    "QQ音乐卡片NapCat直连异常: %s %s",
-                    song.platform,
-                    song.song_id,
-                )
-                direct_ok = False
-            if direct_ok:
-                self.ctx.logger.info(
-                    "QQ音乐卡片已通过NapCat直连发送: %s %s target=%s",
-                    song.platform,
-                    song.song_id,
-                    next(iter(target)),
-                )
-                if jump_card and not silent:
-                    await self.ctx.send.text(
-                        "该歌曲受版权或登录限制无法直接播放，已发送可点击跳转的音乐卡片",
-                        stream_id,
-                    )
-                return True
-            self.ctx.logger.warning(
-                "QQ音乐卡片NapCat直连失败，回退适配器路径: %s %s",
-                song.platform,
-                song.song_id,
-            )
-
-        # 2. 回退：走 MaiBot 适配器自定义 music 段（部分适配器可透传 type=custom）
-        data = {key: value for key, value in payload.items() if value}
-        try:
-            sent = await self.ctx.send.custom("music", data, stream_id)
-        except Exception:
-            self.ctx.logger.exception("发送QQ音乐卡片失败: %s %s", song.platform, song.song_id)
-            if not silent:
-                await self.ctx.send.text(self._qq_card_fallback_text(song), stream_id)
-            return False
-
-        if not sent:
-            self.ctx.logger.warning("QQ音乐卡片发送失败: %s %s", song.platform, song.song_id)
-            if not silent:
-                await self.ctx.send.text(self._qq_card_fallback_text(song), stream_id)
-            return False
-
-        if jump_card and not silent:
-            await self.ctx.send.text(
-                "该歌曲受版权或登录限制无法直接播放，已发送可点击跳转的音乐卡片",
-                stream_id,
-            )
+        self.ctx.logger.info("QQ 音乐已签名卡片已通过 OneBot 直发: song_id=%s", song.song_id)
         return True
 
     def _remember_qq_direct_target(self, stream_id: str, message: dict[str, Any] | None) -> None:
@@ -529,14 +464,6 @@ class MusicPlugin(MaiBotPlugin):
             return target
         return None
 
-    @staticmethod
-    def _qq_card_fallback_text(song: SongInfo) -> str:
-        """QQ 音乐卡片无法生成/发送时的回退提示文本。"""
-        display = song.display().strip()
-        if display:
-            return f"「{display}」的QQ音乐卡片发送失败"
-        return "未能生成QQ音乐卡片，请稍后重试"
-
     async def _send_voice_audio(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
         """获取歌曲音频并以语音消息发送。"""
         voice_source, audio_cache = await self._acquire_voice_send()
@@ -556,13 +483,14 @@ class MusicPlugin(MaiBotPlugin):
                 song.song_id,
                 song.platform,
                 media_id,
-                mp3_only=voice_source == "local",
+                mp3_only=voice_source == "local" and song.platform not in M4A_PLATFORMS,
             )
             if not audio_url:
                 self.ctx.logger.info("未获取到音频URL: %s %s", song.platform, song.song_id)
                 if not silent:
+                    display = song.display().strip() or f"{PLATFORM_NAMES[song.platform]}分享的歌曲"
                     await self.ctx.send.text(
-                        f"找到「{song.display()}」但音乐平台未返回可用音频",
+                        f"找到「{display}」但音乐平台未返回可用音频",
                         stream_id,
                     )
                 return False
@@ -596,20 +524,70 @@ class MusicPlugin(MaiBotPlugin):
                 await audio_cache.release(cache_path)
             await self._release_voice_send()
 
+    def _uses_original_page(self, song: SongInfo) -> bool:
+        mode = self.config.music.play_mode
+        return mode != "link_card" and (
+            song.platform == "kugou" or (mode == "card" and song.platform in PUBLIC_PLATFORMS)
+        )
+
+    async def _send_original_page(self, song: SongInfo, stream_id: str) -> bool:
+        url = public_song_page(song.platform, song.song_id)
+        if url is None:
+            self.ctx.logger.warning("无法构造音乐原站链接: %s %s", song.platform, song.song_id)
+            return False
+        platform_name = PLATFORM_NAMES[song.platform]
+        label = f"【{platform_name}】{song.display()}" if song.name else f"{platform_name}原站链接"
+        return await self.ctx.send.text(f"{label}\n{url}", stream_id)
+
+    async def _send_link_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
+        url = public_song_page(song.platform, song.song_id)
+        if url is None:
+            self.ctx.logger.warning("无法生成图文跳转卡：歌曲标识无效: %s %s", song.platform, song.song_id)
+            if not silent:
+                await self.ctx.send.text("无法生成图文跳转卡：原站歌曲标识无效。", stream_id)
+            return False
+
+        target = await self._resolve_qq_direct_target(stream_id)
+        if target is None:
+            self.ctx.logger.warning("无法解析图文跳转卡的 QQ 发送目标: stream_id=%s", stream_id)
+            if not silent:
+                await self.ctx.send.text("无法发送图文跳转卡：没有找到当前会话的 QQ 目标。", stream_id)
+            return False
+
+        sent, _ = await self._get_api().napcat_send_message([_build_link_card_segment(song, url)], **target)
+        if not sent and not silent:
+            await self.ctx.send.text("图文跳转卡发送失败，请检查 OneBot HTTP 配置和插件日志。", stream_id)
+        return sent
+
     async def _send_song(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        """发送歌曲语音音频或音乐卡片，根据 play_mode 配置分发。"""
+        """按平台能力和播放配置发送语音、卡片或原站链接。"""
+        if self.config.music.play_mode == "link_card":
+            return await self._send_link_card(song, stream_id, silent=silent)
+        if self._uses_original_page(song):
+            return await self._send_original_page(song, stream_id)
         if self.config.music.play_mode == "card":
             return await self._send_music_card(song, stream_id, silent=silent)
+
+        if song.platform in M4A_PLATFORMS and self.config.music.voice_source != "local":
+            if not silent:
+                await self.ctx.send.text(
+                    f"{PLATFORM_NAMES[song.platform]}语音需要使用本地缓存（voice_source=local）", stream_id,
+                )
+            return False
 
         try:
             return await self._send_voice_audio(song, stream_id, silent=silent)
         except AudioCacheError as exc:
             self.ctx.logger.warning("缓存音乐音频失败: %s %s: %s", song.platform, song.song_id, exc)
+            if not silent and song.platform in M4A_PLATFORMS:
+                await self.ctx.send.text(f"{PLATFORM_NAMES[song.platform]}语音发送失败：{exc}", stream_id)
+                return False
         except Exception:
             self.ctx.logger.exception("发送语音音频异常: %s %s", song.platform, song.song_id)
 
         if not silent:
-            await self.ctx.send.text(f"「{song.display()}」的语音音频发送失败", stream_id)
+            display = song.display().strip() or f"{PLATFORM_NAMES[song.platform]}分享的歌曲"
+            await self.ctx.send.text(f"「{display}」的语音音频发送失败", stream_id)
         return False
 
     # ===== 生命周期 =====
@@ -654,6 +632,21 @@ class MusicPlugin(MaiBotPlugin):
 
     # ===== 搜索核心逻辑 =====
 
+    async def _resolve_music_link(self, url: str, *, automatic: bool = False) -> Tuple[str, str] | None:
+        """统一解析消息、命令及分享卡片里的单曲链接。"""
+        result = parse_music_url(url)
+        if result is None:
+            return None
+        platform, _song_id = result
+        source = platform.removesuffix("_short")
+        if automatic and source == "bilibili" and not self.config.music.auto_parse_bilibili_url:
+            return None
+        if not platform.endswith("_short"):
+            return result
+        target = await self._get_api().resolve_short_url(url)
+        resolved = parse_music_url(target) if target else None
+        return resolved if resolved and resolved[0] == source else None
+
     async def _do_search_and_send(
         self,
         query: str,
@@ -670,11 +663,31 @@ class MusicPlugin(MaiBotPlugin):
         Returns:
             (成功与否, 描述文本) 元组。
         """
+        for url in extract_urls(query):
+            parsed = parse_music_url(url)
+            if parsed is None:
+                continue
+            if platform and self._resolve_platform(platform) != parsed[0].removesuffix("_short"):
+                message = "分享链接与指定的音乐平台不一致"
+                await self.ctx.send.text(message, stream_id)
+                return False, message
+            resolved = await self._resolve_music_link(url)
+            if resolved is None:
+                message = "无法解析该单曲分享链接"
+                await self.ctx.send.text(message, stream_id)
+                return False, message
+            song = SongInfo(resolved[1], "", "", "", resolved[0])
+            sent = await self._send_song(song, stream_id)
+            return sent, "已发送歌曲" if sent else "歌曲发送失败"
+
         resolved_platform = self._resolve_platform(platform)
         api = self._get_api()
 
         try:
             results = await api.search(query, resolved_platform, limit=self.config.music.search_limit)
+        except MusicPlatformUnavailable as exc:
+            await self.ctx.send.text(str(exc), stream_id)
+            return False, str(exc)
         except MusicAPIResponseError as exc:
             self.ctx.logger.error("音乐搜索失败: %s", exc)
             if self._error_log is not None:
@@ -694,7 +707,7 @@ class MusicPlugin(MaiBotPlugin):
             return False, "搜索歌曲时出错，请稍后再试"
 
         if not results:
-            platform_name = "网易云音乐" if resolved_platform == "163" else "QQ音乐"
+            platform_name = PLATFORM_NAMES[resolved_platform]
             msg = f"在{platform_name}上未找到「{query}」相关歌曲"
             await self.ctx.send.text(msg, stream_id)
             return False, msg
@@ -721,9 +734,8 @@ class MusicPlugin(MaiBotPlugin):
     @Tool(
         "search_and_play_music",
         description=(
-            "搜索歌曲并发送语音音频。当用户想听歌、点歌、搜歌、找歌时使用此工具。"
-            "不要指定platform参数，让插件自动选择可用平台。"
-            "本工具已内置重试和换源逻辑，如果返回播放失败，不要重复调用，直接告诉用户结果即可。"
+            "搜索歌曲并按平台能力发送语音、卡片或原站链接。用户指定音乐平台时传 platform；"
+            "未指定时使用默认平台。不要把原站链接说成已播放，不要在工具返回失败后重复调用。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -732,18 +744,25 @@ class MusicPlugin(MaiBotPlugin):
                 description="歌曲名或关键词",
                 required=True,
             ),
+            ToolParameterInfo(
+                name="platform",
+                param_type=ToolParamType.STRING,
+                description="用户指定的音乐平台；支持 163/wyy、qq、汽水/qs、B站/bili/b、酷狗/kg 等简写",
+                required=False,
+            ),
         ],
     )
     async def handle_search_music(
         self,
         query: str = "",
         stream_id: str = "",
+        platform: str = "",
         **kwargs: Any,
     ) -> dict[str, str]:
         """搜索歌曲并直接播放。
 
         与命令不同，Tool 调用时直接播放最佳匹配，不走"列出候选→用户选歌"流程。
-        默认平台播放失败时自动换另一个平台重试，多首候选逐个尝试。
+        未指定平台时，默认平台失败后尝试旧有音乐源。指定平台时不跨平台重试。
         """
         self._remember_qq_direct_target(stream_id, kwargs.get("message"))
         del kwargs
@@ -752,15 +771,22 @@ class MusicPlugin(MaiBotPlugin):
         if not query.strip():
             return {"name": _TOOL_NAME, "content": "请提供歌曲名或关键词"}
 
-        default = self._resolve_platform("")
-        alt_platform = "163" if default == "qq" else "qq"
-        ordered_platforms = [default, alt_platform]
+        explicit_platform = normalize_platform(platform)
+        if platform.strip() and explicit_platform is None:
+            return {"name": _TOOL_NAME, "content": f"不支持的音乐平台：{platform}"}
+        ordered_platforms = (
+            [explicit_platform] if explicit_platform else list(dict.fromkeys((self._resolve_platform(), "163", "qq")))
+        )
         api = self._get_api()
 
-        # 依次尝试：配置默认平台 → AI 指定平台 → 备选平台
+        # 显式平台不换源；自动点歌保留原有的网易云和 QQ 音乐备选。
         for try_platform in ordered_platforms:
             try:
                 results = await api.search(query, try_platform, limit=self.config.music.search_limit)
+            except MusicPlatformUnavailable as exc:
+                if explicit_platform:
+                    return {"name": _TOOL_NAME, "content": str(exc)}
+                continue
             except MusicAPIResponseError as exc:
                 self.ctx.logger.error("音乐搜索失败(%s): %s", try_platform, exc)
                 if self._error_log is not None:
@@ -784,16 +810,29 @@ class MusicPlugin(MaiBotPlugin):
             if not results:
                 continue
 
-            # 逐个尝试候选歌曲，直到成功播放一首
+            # 逐个尝试候选歌曲，直到成功发送一首
             for song in results:
                 sent = await self._send_song(song, stream_id, silent=True)
+                if self.config.music.play_mode == "link_card":
+                    if sent:
+                        result = f"已发送{PLATFORM_NAMES[song.platform]}图文跳转卡：{song.display()}"
+                    else:
+                        result = (
+                            f"已找到「{song.display()}」，但图文跳转卡发送失败。"
+                            "请检查 OneBot HTTP 配置和插件日志，不要重复调用本工具。"
+                        )
+                    return {"name": _TOOL_NAME, "content": result}
                 if sent:
+                    if self._uses_original_page(song):
+                        result = f"已发送{PLATFORM_NAMES[song.platform]}原站链接：{song.display()}"
+                        return {"name": _TOOL_NAME, "content": result}
                     return {"name": _TOOL_NAME, "content": f"已播放: {song.display()}"}
 
+        tried_names = "、".join(PLATFORM_NAMES[source] for source in ordered_platforms)
         return {
             "name": _TOOL_NAME,
             "content": (
-                f"已尝试在网易云音乐和QQ音乐搜索「{query}」，音乐平台均未返回可用音频。"
+                f"已尝试在{tried_names}搜索「{query}」，未能发送可用结果。"
                 "请不要重复调用本工具，直接告知用户当前无法播放即可。"
             ),
         }
@@ -803,7 +842,7 @@ class MusicPlugin(MaiBotPlugin):
     @Command(
         "点歌",
         description="点歌命令，搜索歌曲并列出选择",
-        pattern=r"^(?P<pfx>\S)点歌(?:\s+(?P<platform>163|qq|网易云音乐|网易|netease|qq音乐|qqmusic))?\s+(?P<query>.+)$",
+        pattern=rf"^(?P<pfx>\S)点歌(?:\s+(?P<platform>{PLATFORM_COMMAND_PATTERN}))?\s+(?P<query>.+)$",
     )
     async def handle_music_command(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, bool]:
         """处理点歌命令。"""
@@ -825,7 +864,7 @@ class MusicPlugin(MaiBotPlugin):
             raw_text = str(kwargs.get("text", "") or kwargs.get("message", "") or "")
             epfx = re.escape(configured_pfx)
             match = re.match(
-                rf"^{epfx}点歌(?:\s+(?P<platform>163|qq|网易云音乐|网易|netease|qq音乐|qqmusic))?\s+(?P<query>.+)$",
+                rf"^{epfx}点歌(?:\s+(?P<platform>{PLATFORM_COMMAND_PATTERN}))?\s+(?P<query>.+)$",
                 raw_text,
                 re.DOTALL,
             )
@@ -834,7 +873,7 @@ class MusicPlugin(MaiBotPlugin):
                 query = match.group("query") or ""
 
         if not query:
-            await self.ctx.send.text(f"用法：{configured_pfx}点歌 [163|qq] <歌曲名>", stream_id)
+            await self.ctx.send.text(f"用法：{configured_pfx}点歌 [163|qq|汽水|B站|酷狗] <歌曲名或单曲链接>", stream_id)
             return False, "缺少歌曲名", True
 
         success, message = await self._do_search_and_send(query, platform_hint, stream_id)
@@ -895,8 +934,11 @@ class MusicPlugin(MaiBotPlugin):
                 return False, "序号超出范围", True
 
         song = results[index - 1]
-        await self._send_song(song, stream_id)
-        return True, f"已选择: {song.display()}", True
+        sent = await self._send_song(song, stream_id)
+        if not sent:
+            async with self._pending_lock:
+                self._pending_choices.setdefault(stream_id, pending)
+        return sent, f"已选择: {song.display()}" if sent else f"发送失败: {song.display()}", True
 
     # ===== EventHandler 组件 =====
 
@@ -970,12 +1012,7 @@ class MusicPlugin(MaiBotPlugin):
                 if isinstance(music_meta, dict) and music_meta:
                     jump_url = str(music_meta.get("jumpUrl") or "").strip()
                     if jump_url:
-                        # 网易云短链需要先解析重定向
-                        if "163cn.tv" in jump_url:
-                            resolved_url = await api.resolve_short_url(jump_url)
-                            if resolved_url:
-                                jump_url = resolved_url
-                        result = parse_music_url(jump_url)
+                        result = await self._resolve_music_link(jump_url, automatic=True)
                         if result:
                             return result
 
@@ -986,11 +1023,7 @@ class MusicPlugin(MaiBotPlugin):
                     qqdocurl = str(detail.get("qqdocurl") or "").strip()
                     miniapp_title = str(detail.get("title") or "").strip()
                     if qqdocurl and miniapp_title in ("QQ音乐", "网易云音乐"):
-                        if "163cn.tv" in qqdocurl:
-                            resolved_url = await api.resolve_short_url(qqdocurl)
-                            if resolved_url:
-                                qqdocurl = resolved_url
-                        result = parse_music_url(qqdocurl)
+                        result = await self._resolve_music_link(qqdocurl, automatic=True)
                         if result:
                             return result
 
@@ -1033,6 +1066,9 @@ class MusicPlugin(MaiBotPlugin):
         if not text or not session_id:
             return {"action": "continue"}
 
+        if re.match(rf"^{re.escape(self.config.music.command_prefix)}点歌(?:\s|$)", text):
+            return {"action": "continue"}
+
         # 记录 QQ 会话目标，供直连 NapCat 发送音乐卡片使用
         self._remember_qq_direct_target(session_id, message)
 
@@ -1049,22 +1085,9 @@ class MusicPlugin(MaiBotPlugin):
                 # card_info.url 来自 parse_music_card_text 对分享文本的提取，
                 # 对于网易云短链接，card_info.url 就是短链接本身
                 if not card_result and card_info.url:
-                    url_result = parse_music_url(card_info.url)
-                    if url_result:
-                        platform, song_id = url_result
-                        # 网易云短链接需要重定向解析
-                        if platform == "163_short":
-                            api = self._get_api()
-                            resolved_url = await api.resolve_short_url(card_info.url)
-                            if resolved_url:
-                                short_result = parse_music_url(resolved_url)
-                                if short_result and short_result[0] != "163_short":
-                                    platform, song_id = short_result
-                                    card_result = (platform, song_id)
-                        else:
-                            card_result = url_result
+                    card_result = await self._resolve_music_link(card_info.url, automatic=True)
 
-                if card_result and card_result[0] not in ("163_short", "qq_short"):
+                if card_result:
                     platform, song_id = card_result
                     sent = await self._send_song(
                         SongInfo(
@@ -1141,26 +1164,12 @@ class MusicPlugin(MaiBotPlugin):
 
         # 尝试解析每个 URL
         for url in urls:
-            result = parse_music_url(url)
+            result = await self._resolve_music_link(url, automatic=True)
             if result is None:
                 continue
 
             platform, song_id = result
-
-            # 处理短链接（163cn.tv / c6.y.qq.com）— 需重定向解析
-            if platform in ("163_short", "qq_short"):
-                api = self._get_api()
-                resolved_url = await api.resolve_short_url(url)
-                if resolved_url:
-                    short_result = parse_music_url(resolved_url)
-                    if short_result and short_result[0] not in ("163_short", "qq_short"):
-                        platform, song_id = short_result
-                    else:
-                        continue
-                else:
-                    continue
-
-            # 发送语音音频（_send_song 内部会补查 QQ 音乐 media_id）
+            # 按当前播放配置发送，语音模式下会补查平台音轨信息。
             sent = await self._send_song(
                 SongInfo(
                     song_id=song_id,

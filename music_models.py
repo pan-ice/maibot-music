@@ -1,0 +1,45 @@
+"""音乐平台共用的歌曲和错误数据。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+class MusicAPIResponseError(RuntimeError):
+    """音乐平台返回的响应不符合预期协议。"""
+
+    def __init__(self, message: str, *, response_detail: str = "") -> None:
+        super().__init__(message)
+        self.response_detail = response_detail
+
+    def diagnostic_message(self) -> str:
+        """返回适合写入独立错误日志的完整诊断信息。"""
+        if not self.response_detail:
+            return str(self)
+        return f"{self} response={self.response_detail}"
+
+
+class MusicPlatformUnavailable(MusicAPIResponseError):
+    """当前未配置所请求的平台能力。"""
+
+
+@dataclass
+class SongInfo:
+    """歌曲信息。"""
+
+    song_id: str  # 平台内的歌曲、投稿或分 P 标识
+    name: str  # 歌曲名
+    artists: str  # 歌手名（逗号分隔）
+    album: str  # 专辑名
+    platform: str  # 平台标识
+    media_id: str = ""  # QQ音乐的 strMediaMid（用于构造播放URL的filename）
+    album_mid: str = ""  # QQ音乐的专辑 mid（用于构造封面URL的filename）
+
+    def display(self) -> str:
+        """返回可读的歌曲描述。"""
+        parts = [self.name]
+        if self.artists:
+            parts.append(f"- {self.artists}")
+        if self.album:
+            parts.append(f"({self.album})")
+        return " ".join(parts)

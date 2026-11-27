@@ -1,15 +1,16 @@
 [plugin]
 enabled = true
-config_version = "1.4.7"
+config_version = "1.7.0"
 
 [music]
-default_platform = "163"
+default_platform = "163"   # 163 / qq / qishui / bilibili / kugou
 command_prefix = "/"   # 命令前缀，如 / 或 #
 auto_parse_url = true
+auto_parse_bilibili_url = false   # 默认不自动响应普通 B 站视频分享
 auto_parse_card = true
 search_limit = 5
 auto_select_first = false   # 多首结果时跳过选歌阶段，直接发送第一首
-play_mode = "card"   # 播放模式: voice(语音音频) 或 card(音乐卡片)
+play_mode = "card"   # voice(语音) / card(音乐卡片或原站链接) / link_card(图文跳转卡)
 voice_source = "local"   # 语音来源: local(本地缓存) 或 remote(远程URL)
 cache_storage_dir = "/root/maimai/MaiBot/data/music_cache"   # MaiBot 写入目录
 cache_napcat_dir = "/app/music_cache"   # NapCat 进程可见的读取目录
@@ -26,7 +27,13 @@ csrf_token = ""     # __csrf CSRF 令牌，与 MUSIC_U 配对
 [qq]
 uin = ""                # QQ音乐登录账号，搜索必需
 qqmusic_key = ""        # QQ音乐登录凭证，搜索必需，账号权益影响可播放范围
+card_sign_url = ""      # QQ 音乐可播卡的签名接口完整 HTTP(S) 地址；仅 card 模式需要
+card_sign_token = ""    # 签名接口的 Bearer Token；未启用鉴权可留空
 
 [napcat]
-http_url = "http://127.0.0.1:9999"   # 解析音乐卡片原始数据 + 直连发送QQ音乐卡片
-http_token = ""                      # NapCat 访问令牌（留空则不鉴权）
+http_url = "http://127.0.0.1:9999"   # NapCat 或 SnowLuma 的 OneBot HTTP 地址，用于读取原始消息和发送卡片
+http_token = ""                      # OneBot HTTP 访问令牌（未启用鉴权可留空）
+
+[qishui]
+search_api_url = ""  # 自建 SodaServer 的基础地址；留空时可以解析单曲链接，不能按关键词搜索
+search_api_key = ""  # SodaServer X-Server-Key，未开启鉴权可留空

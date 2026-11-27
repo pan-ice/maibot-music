@@ -1,9 +1,8 @@
-"""音乐搜索 API 客户端 — 支持网易云音乐和QQ音乐。"""
+"""音乐搜索、播放和适配器 API 客户端。"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from typing import Any, Dict, List
 from urllib.parse import urljoin, urlparse
 
 import hashlib
@@ -14,6 +13,11 @@ import secrets
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import httpx
+
+from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
+from .platforms import PUBLIC_PLATFORMS
+from .public_sources import PublicMusicSources
+from .url_parser import QQ_SONG_PAGE_TEMPLATE, qq_album_cover_url
 
 logger = logging.getLogger("maibot-music.api")
 
@@ -80,25 +84,8 @@ _QQ_HEADERS = {
     "Referer": "https://y.qq.com/",
 }
 
-# QQ音乐卡片（插件自解析构造自定义卡片）所用模板与直链音质顺序
-_QQ_CARD_SONG_URL_TEMPLATE = "https://y.qq.com/n/ryqq/songDetail/{song_id}"
-_QQ_CARD_COVER_URL_TEMPLATE = "https://y.qq.com/music/photo_new/T002R300x300M000{album_mid}.jpg?max_age=2592000"
 # 直链优先 m4a(C400)，失败回退 mp3-128k(M500)
 _QQ_CARD_AUDIO_QUALITIES = (("C400", ".m4a"), ("M500", ".mp3"))
-
-
-class MusicAPIResponseError(RuntimeError):
-    """音乐平台返回的响应不符合预期协议。"""
-
-    def __init__(self, message: str, *, response_detail: str = "") -> None:
-        super().__init__(message)
-        self.response_detail = response_detail
-
-    def diagnostic_message(self) -> str:
-        """返回适合写入独立错误日志的完整诊断信息。"""
-        if not self.response_detail:
-            return str(self)
-        return f"{self} response={self.response_detail}"
 
 
 def _sanitize_response_value(value: Any) -> Any:
@@ -246,28 +233,6 @@ def _request_error_detail(exc: httpx.RequestError) -> str:
     return _response_detail(f"{type(exc).__name__}: {exc}")
 
 
-@dataclass
-class SongInfo:
-    """歌曲信息。"""
-
-    song_id: str  # 歌曲ID（网易云为数字ID，QQ音乐为mid）
-    name: str  # 歌曲名
-    artists: str  # 歌手名（逗号分隔）
-    album: str  # 专辑名
-    platform: str  # "163" 或 "qq"
-    media_id: str = ""  # QQ音乐的 strMediaMid（用于构造播放URL的filename）
-    album_mid: str = ""  # QQ音乐的专辑 mid（用于构造封面URL的filename）
-
-    def display(self) -> str:
-        """返回可读的歌曲描述。"""
-        parts = [self.name]
-        if self.artists:
-            parts.append(f"- {self.artists}")
-        if self.album:
-            parts.append(f"({self.album})")
-        return " ".join(parts)
-
-
 # ===== eapi 加密工具 =====
 
 
@@ -310,6 +275,10 @@ class MusicSearchClient:
         qq_cookie: QQ音乐登录 Cookie，形如 {"uin": "...", "qqmusic_key": "..."}。
         napcat_url: NapCat HTTP API 地址（用于获取消息原始 JSON 解析音乐卡片）。
         napcat_token: NapCat HTTP API 访问令牌。
+        qishui_search_url: 可选的汽水音乐自建搜索服务地址。
+        qishui_search_key: 汽水音乐自建搜索服务访问密钥。
+        qq_card_sign_url: QQ 音乐 Ark 签名接口完整地址。
+        qq_card_sign_token: 签名接口的可选 Bearer Token。
     """
 
     def __init__(
@@ -318,6 +287,10 @@ class MusicSearchClient:
         qq_cookie: dict[str, str] | None = None,
         napcat_url: str = "",
         napcat_token: str = "",
+        qishui_search_url: str = "",
+        qishui_search_key: str = "",
+        qq_card_sign_url: str = "",
+        qq_card_sign_token: str = "",
     ) -> None:
         self._netease_cookie = netease_cookie or {}
         self._qq_cookie = {key: value.strip() for key, value in (qq_cookie or {}).items()}
@@ -341,11 +314,11 @@ class MusicSearchClient:
                 path="/",
             )
 
-        qq_cookies = {}
+        qq_cookies = httpx.Cookies()
         if self._qq_cookie.get("uin"):
-            qq_cookies["uin"] = self._qq_cookie["uin"]
+            qq_cookies.set("uin", self._qq_cookie["uin"], domain=".qq.com", path="/")
         if self._qq_cookie.get("qqmusic_key"):
-            qq_cookies["qqmusic_key"] = self._qq_cookie["qqmusic_key"]
+            qq_cookies.set("qqmusic_key", self._qq_cookie["qqmusic_key"], domain=".qq.com", path="/")
 
         # 搜索和播放地址接口必须共享网易云会话，确保搜索响应设置的
         # NMTID 等 Cookie 能用于首次 EAPI 播放地址请求。
@@ -365,6 +338,7 @@ class MusicSearchClient:
             # 同上：QQ 音乐同样是国内站点，走代理会被判成海外 IP
             trust_env=False,
         )
+        self._public_sources = PublicMusicSources(_REQUEST_TIMEOUT, qishui_search_url, qishui_search_key)
         # NapCat HTTP API 客户端（用于获取消息原始 JSON 解析音乐卡片）
         napcat_headers: dict[str, str] = {"Content-Type": "application/json"}
         if self._napcat_token:
@@ -376,6 +350,12 @@ class MusicSearchClient:
                 headers=napcat_headers,
                 timeout=_REQUEST_TIMEOUT,
             )
+        self._qq_card_sign_url = qq_card_sign_url.strip()
+        self._qq_card_sign_client: httpx.AsyncClient | None = None
+        if self._qq_card_sign_url:
+            token = qq_card_sign_token.strip()
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            self._qq_card_sign_client = httpx.AsyncClient(headers=headers, timeout=_REQUEST_TIMEOUT, trust_env=False)
 
     async def close(self) -> None:
         """关闭 HTTP 客户端。"""
@@ -383,6 +363,7 @@ class MusicSearchClient:
             self._netease_client,
             self._qq_client,
             self._napcat_client,
+            self._qq_card_sign_client,
         ):
             if client is None:
                 continue
@@ -390,13 +371,14 @@ class MusicSearchClient:
                 await client.aclose()
             except Exception:
                 pass
+        await self._public_sources.close()
 
     async def search(self, query: str, platform: str, limit: int = 5) -> list[SongInfo]:
         """搜索歌曲。
 
         Args:
             query: 搜索关键词。
-            platform: 音乐平台，"163" 或 "qq"。
+            platform: 音乐平台标识。
             limit: 返回结果数量上限。
 
         Returns:
@@ -404,7 +386,11 @@ class MusicSearchClient:
         """
         if platform == "qq":
             return await self.search_qq(query, limit)
-        return await self.search_netease(query, limit)
+        if platform == "163":
+            return await self.search_netease(query, limit)
+        if platform in PUBLIC_PLATFORMS:
+            return await self._public_sources.search(query, platform, limit)
+        raise ValueError(f"不支持的音乐平台: {platform}")
 
     async def search_netease(self, query: str, limit: int = 5) -> list[SongInfo]:
         """搜索网易云音乐。
@@ -803,7 +789,7 @@ class MusicSearchClient:
 
         Args:
             song_id: 歌曲ID。
-            platform: 音乐平台，"163" 或 "qq"。
+            platform: 音乐平台标识。
             media_id: QQ音乐的 strMediaMid（用于构造播放URL的filename）。
             mp3_only: 是否只请求 MP3 音频，用于本地语音缓存。
 
@@ -812,7 +798,11 @@ class MusicSearchClient:
         """
         if platform == "qq":
             return await self._get_qq_song_url(song_id, media_id, mp3_only=mp3_only)
-        return await self._get_netease_song_url(song_id, mp3_only=mp3_only)
+        if platform == "163":
+            return await self._get_netease_song_url(song_id, mp3_only=mp3_only)
+        if platform in PUBLIC_PLATFORMS and not mp3_only:
+            return await self._public_sources.audio_url(platform, song_id)
+        raise ValueError(f"不支持的平台或音频格式: {platform}")
 
     async def _get_netease_song_url(self, song_id: str, *, mp3_only: bool = False) -> str | None:
         """获取网易云音乐歌曲的播放 URL。
@@ -1162,16 +1152,16 @@ class MusicSearchClient:
         )
         return None
 
-    # ===== QQ 音乐卡片（自解析元数据与直链，构造自定义卡片） =====
+    # ===== QQ 音乐卡片 =====
 
     async def qq_music_card(self, song: SongInfo) -> dict[str, str] | None:
-        """构造可播放 QQ 音乐卡片所需的 OneBot music 段数据。
+        """解析 QQ 音乐卡片的歌曲元数据和播放地址。
 
         元数据与可播放直链全部由插件自解析：
         - 元数据与可播放直链走 musicu.fcg，无需登录态即可用于多数歌曲
           （若配置了 qq cookie，则同时享受账号权益）；
         - 直链优先 m4a(C400)，失败回退 mp3-128k(M500)，取到后 HEAD 校验；
-        - 直链不可用时返回 audio 为空串的字段，调用方据此发送跳转卡；
+        - 直链不可用时返回 audio 为空串，调用方可区分无音源和信息不足；
         - 无法取得标题或封面时返回 None，调用方按发送失败处理。
 
         Args:
@@ -1180,7 +1170,7 @@ class MusicSearchClient:
 
         Returns:
             包含 type/url/title/image/content/audio 的字典，
-            audio 可能为空串（跳转卡）；无法构卡时返回 None。
+            audio 可能为空串；无法构卡时返回 None。
         """
         song_id = song.song_id
         if not song_id:
@@ -1203,11 +1193,12 @@ class MusicSearchClient:
                 album_mid = album_mid or detail.album_mid
 
         title = name.strip()
-        if not title or not album_mid:
+        cover = qq_album_cover_url(album_mid)
+        if not title or not cover:
             # 缺少标题或封面（专辑 mid）时无法构卡
             return None
 
-        # 可播放直链：优先 C400(m4a)，失败回退 M500(mp3)；HEAD 校验不可用则降级跳转卡
+        # 可播放直链：优先 C400(m4a)，失败回退 M500(mp3)，仅保留通过 HEAD 校验的地址
         audio = ""
         resource_mid = media_id or song_id
         for prefix, ext in _QQ_CARD_AUDIO_QUALITIES:
@@ -1220,12 +1211,66 @@ class MusicSearchClient:
 
         return {
             "type": "custom",
-            "url": _QQ_CARD_SONG_URL_TEMPLATE.format(song_id=song_id),
+            "url": QQ_SONG_PAGE_TEMPLATE.format(song_id=song_id),
             "title": title,
-            "image": _QQ_CARD_COVER_URL_TEMPLATE.format(album_mid=album_mid),
+            "image": cover,
             "content": artists,
             "audio": audio,
         }
+
+    async def signed_qq_music_card(self, song: SongInfo) -> str:
+        """获取已签名的 Ark 原文，由 OneBot 作为 json 段透传。"""
+        signer = self._qq_card_sign_client
+        if signer is None:
+            raise MusicPlatformUnavailable("QQ 音乐可播卡需要配置 [qq].card_sign_url。")
+        try:
+            url = httpx.URL(self._qq_card_sign_url)
+        except httpx.InvalidURL as exc:
+            raise MusicPlatformUnavailable("[qq].card_sign_url 不是有效的签名接口地址。") from exc
+        if url.scheme not in {"http", "https"} or not url.host or url.userinfo or url.fragment:
+            raise MusicPlatformUnavailable("[qq].card_sign_url 必须是无内嵌凭据和片段的 HTTP(S) 地址。")
+
+        source = await self.qq_music_card(song)
+        if source is None:
+            raise MusicAPIResponseError("QQ 音乐缺少生成卡片所需的标题或封面。")
+        if not source["audio"]:
+            raise MusicPlatformUnavailable("该歌曲没有可用的播放地址，可用 link_card 模式发送原站跳转卡。")
+        payload = {
+            "type": "custom",
+            "url": source["url"],
+            "audio": source["audio"],
+            "title": source["title"],
+            "image": source["image"],
+            "singer": source["content"],
+        }
+        try:
+            response = await signer.post(url, json=payload)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise MusicAPIResponseError(f"QQ 音乐卡签名服务返回 HTTP {exc.response.status_code}。") from exc
+        except httpx.RequestError as exc:
+            raise MusicAPIResponseError(f"QQ 音乐卡签名请求失败：{type(exc).__name__}。") from exc
+
+        raw_ark = response.text
+        try:
+            ark = json.loads(raw_ark)
+            if isinstance(ark, str):
+                raw_ark = ark
+                ark = json.loads(raw_ark)
+        except ValueError as exc:
+            raise MusicAPIResponseError("QQ 音乐卡签名服务未返回有效 JSON。") from exc
+
+        config = ark.get("config") if isinstance(ark, dict) else None
+        if not (
+            isinstance(ark, dict)
+            and isinstance(ark.get("app"), str) and ark["app"].strip()
+            and isinstance(ark.get("view"), str) and ark["view"].strip()
+            and isinstance(ark.get("meta"), dict) and ark["meta"]
+            and isinstance(config, dict)
+            and isinstance(config.get("token"), str) and config["token"].strip()
+        ):
+            raise MusicAPIResponseError("QQ 音乐卡签名服务未返回带签名 token 的 Ark 卡片。")
+        return raw_ark
 
     async def _head_ok(self, url: str, timeout: float = 5.0) -> bool:
         """HEAD 校验音频直链是否可用。
@@ -1247,104 +1292,9 @@ class MusicSearchClient:
 
     # ===== 辅助方法 =====
 
-    # 短链接重定向允许的目标域名白名单
-    _ALLOWED_REDIRECT_HOSTS = frozenset({
-        "music.163.com",
-        "y.music.163.com",
-        "y.qq.com",
-        "i.y.qq.com",
-        "c6.y.qq.com",
-    })
-
-    @staticmethod
-    def _is_allowed_redirect(url: str) -> bool:
-        """检查重定向目标 URL 是否在允许的域名白名单内。
-
-        Args:
-            url: 重定向目标 URL。
-
-        Returns:
-            目标 host 在白名单内返回 True。
-        """
-        from urllib.parse import urlparse
-        try:
-            host = urlparse(url).hostname or ""
-        except Exception:
-            return False
-        return host in MusicSearchClient._ALLOWED_REDIRECT_HOSTS
-
     async def resolve_short_url(self, url: str) -> str | None:
-        """解析音乐短链接，获取重定向后的完整 URL。
-
-        对于 HTTP 302 重定向（如 c6.y.qq.com），只读取 Location header，
-        不下载页面内容。对于 JS 重定向（如 163cn.tv），需要下载 HTML 解析。
-        重定向目标仅允许 music.163.com / y.qq.com 等已知音乐服务域名，
-        防止短链被利用指向内网地址（SSRF）。
-
-        Args:
-            url: 短链接地址。
-
-        Returns:
-            重定向后的最终 URL，失败或目标不在白名单内返回 None。
-        """
-        # 根据域名选择正确的 HTTP 客户端
-        if "y.qq.com" in url:
-            client = self._qq_client
-        else:
-            client = self._netease_client
-
-        # 先尝试只读 Location header（不下载页面）
-        try:
-            resp = await client.get(url, follow_redirects=False)
-            if resp.status_code in (301, 302, 303, 307, 308):
-                location = resp.headers.get("location", "")
-                if location and self._is_allowed_redirect(location):
-                    logger.debug("短链接HTTP重定向: %s → %s", url, location)
-                    return location
-                if location:
-                    logger.warning("短链接重定向目标不在白名单内: %s → %s", url, location)
-        except Exception:
-            logger.debug("短链接HTTP重定向解析失败: %s", url)
-
-        # HTTP 重定向未获取到，尝试跟随重定向后从最终 URL 或 HTML 中提取
-        try:
-            resp = await client.get(url, follow_redirects=True)
-            final_url = str(resp.url)
-
-            # 如果最终 URL 在白名单内，重定向成功
-            if self._is_allowed_redirect(final_url):
-                return final_url
-
-            # 尝试从 HTML 内容中提取跳转 URL（163cn.tv JS 重定向的情况）
-            html = resp.text
-            meta_match = re.search(
-                r'<meta\s+http-equiv=["\']refresh["\']\s+content=["\']?\d+;\s*url=([^"\'>\s]+)',
-                html,
-                re.IGNORECASE,
-            )
-            if meta_match:
-                meta_url = meta_match.group(1).strip()
-                if self._is_allowed_redirect(meta_url):
-                    return meta_url
-                logger.warning("短链接meta重定向目标不在白名单内: %s → %s", url, meta_url)
-                return None
-            js_match = re.search(
-                r'window\.location(?:\.href)?\s*=\s*["\']([^"\']+)["\']',
-                html,
-            )
-            if js_match:
-                js_url = js_match.group(1).strip()
-                if self._is_allowed_redirect(js_url):
-                    return js_url
-                logger.warning("短链接JS重定向目标不在白名单内: %s → %s", url, js_url)
-                return None
-
-            # 最终 URL 不在白名单内
-            logger.warning("短链接最终目标不在白名单内: %s → %s", url, final_url)
-            return None
-        except Exception:
-            logger.debug("短链接解析失败: %s", url)
-            return None
+        """用独立客户端逐跳解析音乐短链。"""
+        return await self._public_sources.resolve_short_url(url)
 
     async def get_raw_message(self, message_id: int) -> dict[str, Any] | None:
         """通过 NapCat HTTP API 获取消息原始 JSON。
@@ -1375,34 +1325,28 @@ class MusicSearchClient:
 
         return data
 
-    # ===== NapCat 直连发送（绕过 MaiBot 适配器的 music 段改写） =====
+    # ===== OneBot HTTP 直连发送 =====
 
     async def napcat_send_message(
         self,
-        message: str,
+        message: str | List[Dict[str, Any]],
         *,
         group_id: str = "",
         user_id: str = "",
     ) -> tuple[bool, dict[str, Any]]:
-        """直连 NapCat HTTP API 发送一条 OneBot 消息（CQ 字符串形式）。
-
-        用于发送 QQ 音乐自定义卡片：MaiBot 适配器只按固定结构处理 music
-        段（如仅 platform+id），会把带 url/audio/title/image/content 的
-        自定义卡片误判为不支持内容并降级成文本。此处直接调用
-        /send_group_msg 或 /send_private_msg 直发 OneBot 自定义音乐卡片，
-        仅在 napcat.http_url 已配置时可用。
+        """通过 napcat.http_url 直接发送 OneBot 消息，保留原始消息段。
 
         Args:
-            message: 待发送的 CQ 消息文本。
+            message: CQ 消息文本或 OneBot 段数组。
             group_id: 目标群号（群聊，与 user_id 二选一）。
             user_id: 目标 QQ 号（私聊，与 group_id 二选一）。
 
         Returns:
-            (是否成功, NapCat 完整响应 dict)。
+            (是否成功, OneBot 完整响应 dict)。
         """
         napcat_client = getattr(self, "_napcat_client", None)
         if napcat_client is None:
-            logger.warning("NapCat HTTP API 未配置，无法直连发送（napcat_url 为空）")
+            logger.warning("OneBot HTTP API 未配置，无法直连发送（napcat.http_url 为空）")
             return False, {}
 
         if not message:
@@ -1415,7 +1359,7 @@ class MusicSearchClient:
             path = "/send_private_msg"
             payload = {"user_id": int(user_id), "message": message}
         else:
-            logger.warning("NapCat 直连发送缺少目标群号/QQ号")
+            logger.warning("OneBot 直连发送缺少目标群号/QQ号")
             return False, {}
 
         try:
@@ -1424,7 +1368,7 @@ class MusicSearchClient:
             data = resp.json()
         except Exception as exc:
             logger.warning(
-                "NapCat 直连发送请求失败: path=%s error=%s",
+                "OneBot 直连发送请求失败: path=%s error=%s",
                 path,
                 type(exc).__name__,
             )
@@ -1432,7 +1376,7 @@ class MusicSearchClient:
 
         if not isinstance(data, dict):
             logger.warning(
-                "NapCat 直连发送响应异常: path=%s type=%s",
+                "OneBot 直连发送响应异常: path=%s type=%s",
                 path,
                 type(data).__name__,
             )
@@ -1440,12 +1384,6 @@ class MusicSearchClient:
 
         ok = data.get("status") == "ok" or data.get("retcode") == 0
         if not ok:
-            # 不回显整条消息（含 vkey 直链），只记录业务码
-            logger.warning(
-                "NapCat 直连发送业务失败: path=%s retcode=%r message=%r wording=%r",
-                path,
-                data.get("retcode"),
-                data.get("message"),
-                data.get("wording"),
-            )
+            # 不回显可能含 vkey 或卡片签名 token 的响应内容，只记录业务码
+            logger.warning("OneBot 直连发送业务失败: path=%s retcode=%r", path, data.get("retcode"))
         return ok, data

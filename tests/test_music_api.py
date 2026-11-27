@@ -1,21 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import importlib.util
 import logging
-import sys
 
+from maibot_music_test_target import music_api as _MODULE
 import pytest
 
-_MODULE_PATH = Path(__file__).parents[1] / "music_api.py"
-_SPEC = importlib.util.spec_from_file_location("maibot_music_api_test", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _MODULE
-_SPEC.loader.exec_module(_MODULE)
 MusicAPIResponseError = _MODULE.MusicAPIResponseError
 MusicSearchClient = _MODULE.MusicSearchClient
 
@@ -793,7 +785,7 @@ async def test_qq_music_card_m4a_head_fail_falls_back_to_mp3() -> None:
 
 
 @pytest.mark.asyncio
-async def test_qq_music_card_without_audio_is_jump_card() -> None:
+async def test_qq_music_card_preserves_metadata_without_audio() -> None:
     client = make_client()
     song = _MODULE.SongInfo(
         song_id="song-mid",

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import AsyncIterator, Callable, Dict, Literal, ParamSpec, TypeVar
+from urllib.parse import urljoin
+
 import asyncio
 import hashlib
 import os
 import re
 import time
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-
 import httpx
+
+from .platforms import M4A_PLATFORMS
+from .url_parser import is_public_audio_url, public_song_page
 
 _MP3_CONTENT_TYPES = frozenset({
     "audio/mpeg",
@@ -18,20 +24,40 @@ _MP3_CONTENT_TYPES = frozenset({
     "audio/x-mpeg",
     "application/octet-stream",
 })
+_M4A_CONTENT_TYPES = frozenset({"audio/mp4", "audio/m4a", "audio/x-m4a", "video/mp4", "application/octet-stream"})
+_M4A_CACHE_PREFIXES = tuple(f"{platform}_" for platform in M4A_PLATFORMS)
+_DOWNLOAD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+_PUBLIC_DOWNLOAD_USER_AGENT = _DOWNLOAD_USER_AGENT + " Chrome/130.0.0.0 Safari/537.36"
 _AUDIO_DOWNLOAD_HEADERS = {
     "163": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": _DOWNLOAD_USER_AGENT,
         "Referer": "https://music.163.com/",
     },
     "qq": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": _DOWNLOAD_USER_AGENT,
         "Referer": "https://y.qq.com/",
     },
+    "bilibili": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Range": "bytes=0-"},
+    "qishui": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Referer": "https://www.qishui.com/", "Range": "bytes=0-"},
 }
 _SAFE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9_-]+")
 _MPEG1_LAYER3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
 _MPEG2_LAYER3_BITRATES = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
 _MPEG1_SAMPLE_RATES = (44100, 48000, 32000)
+_DiskArgs = ParamSpec("_DiskArgs")
+_DiskResult = TypeVar("_DiskResult")
+
+
+async def _run_disk_io(
+    operation: Callable[_DiskArgs, _DiskResult], *args: _DiskArgs.args, **kwargs: _DiskArgs.kwargs,
+) -> _DiskResult:
+    """在线程中执行文件操作，取消时先等待在途操作结束。"""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await worker
+        raise
 
 
 class AudioCacheError(Exception):
@@ -56,7 +82,7 @@ class _DownloadState:
 
 
 class MusicAudioCache:
-    """下载并维护供 NapCat 读取的 MP3 音频缓存。"""
+    """下载并维护供 NapCat 读取的 MP3 / M4A 音频缓存。"""
 
     def __init__(
         self,
@@ -96,18 +122,19 @@ class MusicAudioCache:
             await self._client.aclose()
 
     async def get_or_download(self, platform: str, song_id: str, audio_url: str) -> Path:
-        """返回已加发送保护的缓存文件；缓存不存在时下载远程 MP3。"""
+        """返回已加发送保护的缓存文件；缓存不存在时下载对应格式的音频。"""
         cache_key = self._build_cache_key(platform, song_id)
-        target_path = self.storage_dir / f"{cache_key}.mp3"
+        audio_format: Literal["mp3", "m4a"] = "m4a" if platform in M4A_PLATFORMS else "mp3"
+        target_path = self.storage_dir / f"{cache_key}.{audio_format}"
         download_state = await self._acquire_download_state(cache_key)
 
         try:
             async with download_state.lock:
                 target_key = target_path.absolute()
                 async with self._state_lock:
-                    if target_path.is_symlink():
+                    if await asyncio.to_thread(target_path.is_symlink):
                         await asyncio.to_thread(target_path.unlink)
-                    cache_hit = await asyncio.to_thread(self._is_valid_cache_file, target_path)
+                    cache_hit = await asyncio.to_thread(self._is_valid_cache_file, target_path, audio_format)
                     if cache_hit:
                         await asyncio.to_thread(os.utime, target_path, None)
                     self._active_paths[target_key] = self._active_paths.get(target_key, 0) + 1
@@ -116,7 +143,7 @@ class MusicAudioCache:
                     return target_path
 
                 try:
-                    await self._download(platform, audio_url, target_path)
+                    await self._download(platform, song_id, audio_url, target_path, audio_format)
                     async with self._state_lock:
                         await asyncio.to_thread(self._enforce_size_limit_sync, target_path)
                     return target_path
@@ -172,17 +199,56 @@ class MusicAudioCache:
         async with self._state_lock:
             await asyncio.to_thread(self._enforce_size_limit_sync, protected_path)
 
-    async def _download(self, platform: str, audio_url: str, target_path: Path) -> None:
-        temp_path = target_path.with_suffix(".mp3.part")
+    @asynccontextmanager
+    async def _open_audio_stream(
+        self, url: str, headers: Dict[str, str], platform: str,
+    ) -> AsyncIterator[httpx.Response]:
+        if platform not in M4A_PLATFORMS:
+            async with self._client.stream("GET", url, headers=headers) as response:
+                yield response
+            return
+
+        for _ in range(4):
+            if not is_public_audio_url(url, platform):
+                raise AudioCacheError("音频地址不属于所选平台的公开 CDN")
+            async with self._client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+                if response.has_redirect_location:
+                    try:
+                        url = urljoin(url, response.headers["location"])
+                    except ValueError:
+                        raise AudioCacheError("音频 CDN 返回无效的重定向地址") from None
+                    continue
+                yield response
+                return
+        raise AudioCacheError("音频 CDN 重定向次数过多")
+
+    async def _download(
+        self, platform: str, song_id: str, audio_url: str, target_path: Path, audio_format: Literal["mp3", "m4a"],
+    ) -> None:
+        is_m4a = audio_format == "m4a"
+        temp_path = target_path.with_suffix(f".{audio_format}.part")
         await asyncio.to_thread(temp_path.unlink, missing_ok=True)
         headers = _AUDIO_DOWNLOAD_HEADERS.get(platform, {})
+        if platform == "bilibili":
+            referer = public_song_page(platform, song_id)
+            if referer is None:
+                raise AudioCacheError("B站视频或分 P 标识无效")
+            headers = {**headers, "Referer": referer}
 
         try:
-            async with self._client.stream("GET", audio_url, headers=headers) as response:
+            async with self._open_audio_stream(audio_url, headers, platform) as response:
+                if is_m4a and not response.is_success:
+                    raise AudioCacheError(f"音频 CDN 请求失败: HTTP {response.status_code}")
                 response.raise_for_status()
+                if is_m4a and response.status_code == 206:
+                    content_range = response.headers.get("content-range", "")
+                    requested_range = re.fullmatch(r"bytes 0-([0-9]+)/([0-9]+)", content_range)
+                    if not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
+                        raise AudioCacheError("音频 CDN 未返回完整音轨")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type and content_type not in _MP3_CONTENT_TYPES:
-                    raise AudioCacheError(f"音频响应不是 MP3: {content_type}")
+                allowed_types = _M4A_CONTENT_TYPES if is_m4a else _MP3_CONTENT_TYPES
+                if content_type and content_type not in allowed_types:
+                    raise AudioCacheError(f"音频响应不是 {audio_format.upper()}: {content_type}")
 
                 content_length = response.headers.get("content-length")
                 if content_length:
@@ -194,17 +260,21 @@ class MusicAudioCache:
                         raise AudioCacheError("音频文件超过缓存单文件大小限制")
 
                 total_size = 0
-                with temp_path.open("wb") as file:
+                resources = ExitStack()
+                try:
+                    file = await _run_disk_io(lambda: resources.enter_context(temp_path.open("wb")))
                     async for chunk in response.aiter_bytes(64 * 1024):
                         if not chunk:
                             continue
                         total_size += len(chunk)
                         if total_size > self.max_file_size_bytes:
                             raise AudioCacheError("音频文件超过缓存单文件大小限制")
-                        file.write(chunk)
+                        await _run_disk_io(file.write, chunk)
+                finally:
+                    await _run_disk_io(resources.close)
 
-            if total_size == 0 or not await asyncio.to_thread(self._is_valid_cache_file, temp_path):
-                raise AudioCacheError("下载内容不是有效的 MP3 文件")
+            if total_size == 0 or not await asyncio.to_thread(self._is_valid_cache_file, temp_path, audio_format):
+                raise AudioCacheError(f"下载内容不是有效的 {audio_format.upper()} 文件")
 
             await asyncio.to_thread(temp_path.replace, target_path)
         except BaseException:
@@ -223,7 +293,7 @@ class MusicAudioCache:
                 if now - path.stat().st_mtime > 3600:
                     path.unlink(missing_ok=True)
                 continue
-            if path.suffix.lower() != ".mp3":
+            if not self._has_cache_audio_filename(path):
                 continue
             if path.absolute() in self._active_paths:
                 continue
@@ -235,7 +305,7 @@ class MusicAudioCache:
         files = [
             path
             for path in self.storage_dir.iterdir()
-            if not path.is_symlink() and path.is_file() and path.suffix.lower() == ".mp3"
+            if not path.is_symlink() and path.is_file() and self._has_cache_audio_filename(path)
         ]
         total_size = sum(path.stat().st_size for path in files)
         if total_size <= self.max_size_bytes:
@@ -264,11 +334,22 @@ class MusicAudioCache:
         return f"{safe_platform}_{safe_song_id}"
 
     @staticmethod
-    def _is_valid_cache_file(path: Path) -> bool:
+    def _has_cache_audio_filename(path: Path) -> bool:
+        return path.suffix.lower() == ".mp3" or (
+            path.suffix.lower() == ".m4a" and path.name.startswith(_M4A_CACHE_PREFIXES)
+        )
+
+    @staticmethod
+    def _is_valid_cache_file(path: Path, audio_format: Literal["mp3", "m4a"] = "mp3") -> bool:
         if path.is_symlink() or not path.is_file() or path.stat().st_size < 4:
             return False
 
         with path.open("rb") as file:
+            if audio_format == "m4a":
+                header = file.read(16)
+                box_size = int.from_bytes(header[:4], "big")
+                return len(header) == 16 and header[4:8] == b"ftyp" and 16 <= box_size < path.stat().st_size
+
             header = file.read(10)
             frame_offset = 0
             if header.startswith(b"ID3"):
