@@ -22,7 +22,7 @@ _SHORT_HOSTS = {
     "bilibili": frozenset({"b23.tv", "bili2233.cn"}),
     "kugou": frozenset({"t1.kugou.com", "t3.kugou.com", "t5.kugou.com"}),
 }
-_AUDIO_DOMAINS = {
+_MEDIA_DOMAINS = {
     "bilibili": ("bilivideo.com", "bilivideo.cn"),
     "qishui": ("douyinvod.com", "qishui.com"),
 }
@@ -59,12 +59,12 @@ def _is_short_host(host: str | None, platform: str) -> bool:
     return host in _SHORT_HOSTS[platform]
 
 
-def is_public_audio_url(url: str, platform: str) -> bool:
-    """仅允许从对应平台的 HTTPS 音频 CDN 取流。"""
+def is_public_media_url(url: str, platform: str) -> bool:
+    """仅允许从对应平台的 HTTPS 媒体 CDN 取流。"""
     parts = split_http_url(url)
     if parts is None or parts.scheme != "https" or parts.hostname is None:
         return False
-    return any(parts.hostname == domain or parts.hostname.endswith(f".{domain}") for domain in _AUDIO_DOMAINS[platform])
+    return any(parts.hostname == domain or parts.hostname.endswith(f".{domain}") for domain in _MEDIA_DOMAINS[platform])
 
 
 def parse_music_url(url: str) -> Tuple[str, str] | None:

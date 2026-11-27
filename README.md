@@ -26,7 +26,7 @@ MaiBot 音乐插件，支持搜索点歌、解析音乐链接，发送语音音�
 | `{pfx}点歌 酷狗 <歌曲名或单曲链接>` | 搜索酷狗，发送原站单曲链接 | `/点歌 酷狗 晴天` |
 | `{pfx}选歌 <序号>` | 选择搜索结果中的歌曲 | `/选歌 1` |
 
-搜索到多首歌曲时会列出选择列表，使用 `{pfx}选歌 <序号>` 选择。只有一首结果时直接发送。若配置 `music.auto_select_first = true`，则多首结果时也跳过选歌阶段，直接发送第一首。
+搜索到多首歌曲时默认列出选择列表，使用 `{pfx}选歌 <序号>` 选择。只有一首结果时直接发送。多首结果时可以开启 `music.auto_select_first` 直接发送第一首，或者在关闭它时开启 `music.llm_select_song` 由模型选歌。
 `{pfx}` 为配置的命令前缀，默认为 `/`，可在配置中修改（如 `#`）。
 
 点歌命令、LLM 工具的 `platform` 参数和 `music.default_platform` 共用平台简写，英文不区分大小写：
@@ -43,7 +43,7 @@ MaiBot 音乐插件，支持搜索点歌、解析音乐链接，发送语音音�
 
 ## LLM 调用
 
-AI 通过 `search_and_play_music` 工具点歌时，会逐首尝试并直接发送结果，不走选歌流程。传入 `platform` 可固定平台；不传则先用默认平台，再尝试网易云和 QQ 音乐。发送原站链接与在聊天内播放是不同的结果。
+AI 通过 `search_and_play_music` 工具点歌时，默认按候选顺序尝试发送，不需要用户选歌。传入 `platform` 可固定平台；不传则先用默认平台，再尝试网易云和 QQ 音乐。发送原站链接与在聊天内播放是不同的结果。
 
 ## 配置
 
@@ -56,7 +56,9 @@ AI 通过 `search_and_play_music` 工具点歌时，会逐首尝试并直接发�
 | `music.auto_parse_bilibili_url` | `false` | 与 `auto_parse_url` 同时开启时，自动处理 B 站视频链接；显式点歌始终可用 |
 | `music.auto_parse_card` | `true` | 是否自动解析音乐分享卡片（QQ音乐/网易云卡片和小程序） |
 | `music.search_limit` | `5` | 搜索结果数量 |
+| `music.preferred_artists` | `[]` | 优先展示和尝试播放的歌手名单 |
 | `music.auto_select_first` | `false` | 多首结果时跳过选歌阶段，直接发送第一首 |
+| `music.llm_select_song` | `false` | 关闭自动播放第一首时，让 LLM 从多个候选中选歌 |
 | `music.play_mode` | `"card"` | 发送模式：`voice`(语音)、`card`(音乐卡片 / 原站链接) 或 `link_card`(图文跳转卡) |
 | `music.voice_source` | `"local"` | voice 模式的音频来源：`local`(MaiBot 下载到共享缓存) 或 `remote`(NapCat 直接下载远程 URL) |
 | `music.cache_storage_dir` | `"/root/maimai/MaiBot/data/music_cache"` | MaiBot 写入音乐缓存的目录 |
@@ -64,8 +66,8 @@ AI 通过 `search_and_play_music` 工具点歌时，会逐首尝试并直接发�
 | `music.cache_max_size_mb` | `1024` | 缓存容量上限，超出后按最久未使用顺序淘汰 |
 | `music.cache_expire_hours` | `24` | 删除超过此时间未使用的缓存 |
 | `music.cache_cleanup_interval_hours` | `24` | 过期缓存清理间隔 |
-| `music.cache_max_file_size_mb` | `50` | 单个音频文件的下载大小上限 |
-| `music.cache_download_timeout_seconds` | `30` | MaiBot 下载音频的超时时间 |
+| `music.cache_max_file_size_mb` | `50` | 单个音频或视频文件的下载大小上限 |
+| `music.cache_download_timeout_seconds` | `30` | MaiBot 下载音视频的超时时间 |
 | `netease.MUSIC_U` | `""` | 网易云 `MUSIC_U`（用于高音质/付费歌曲） |
 | `netease.csrf_token` | `""` | 网易云 `__csrf`（与 MUSIC_U 配对） |
 | `qq.uin` | `""` | QQ音乐 `uin`（登录账号，搜索必需） |
@@ -76,6 +78,17 @@ AI 通过 `search_and_play_music` 工具点歌时，会逐首尝试并直接发�
 | `napcat.http_token` | `""` | OneBot HTTP 访问令牌（未启用鉴权可留空） |
 | `qishui.search_api_url` | `""` | 自建 SodaServer 基础地址，如 `http://127.0.0.1:16690`；留空时只支持汽水单曲链接 |
 | `qishui.search_api_key` | `""` | 自建搜索服务的 `X-Server-Key`；未启用鉴权可留空 |
+| `bilibili.output_mode` | `"inherit"` | B 站发送方式：跟随音乐设置、音频（`voice`）或视频（`video`） |
+
+### 歌手偏好
+
+在 `[music]` 中设置 `preferred_artists = ["周杰伦", "林俊杰"]`，即可让 `/点歌` 和 LLM 点歌把搜索结果中这些歌手的歌曲排在前面。按完整歌手名匹配，忽略大小写和首尾空白；合唱中命中任意一位即可。命中与未命中的歌曲在各自组内保持平台原顺序，名单填写顺序不影响排名。该设置不增加搜索结果数量，也不改变单曲链接指向的歌曲。
+
+### LLM 选歌
+
+在 `[music]` 中设置 `auto_select_first = false` 和 `llm_select_song = true`。`/点歌` 和 `search_and_play_music` 搜到多首候选时，由 MaiBot 的通用模型任务（`utils`）根据点歌关键词和候选的歌名、歌手、专辑选择一首。同等匹配时按候选顺序优先考虑偏好歌手，明确指定的歌手或版本优先于偏好。
+
+没有合适候选、模型调用失败或所选歌曲发送失败时会给出提示，不会改播其他候选。启用 `auto_select_first`、只有一首结果或直接用 `/点歌` 播放单曲链接时不会调用模型。
 
 ### Cookie 获取方法
 
@@ -99,7 +112,7 @@ AI 通过 `search_and_play_music` 工具点歌时，会逐首尝试并直接发�
 
 汽水单曲链接不依赖自建服务。关键词搜索可使用自行部署并具备搜索能力的 [SodaServer](https://github.com/snowy-yang/SodaServer)，配置其基础地址即可。插件仅调用搜索接口，不调用登录、解密或代理取流接口，也不向公共聚合 API 发送关键词。
 
-汽水和 B 站语音需要 `music.voice_source = "local"`。原站链接不是 QQ 音乐卡片，也不表示歌曲已在聊天内播放。
+汽水和跟随音乐设置的 B 站语音需要 `music.voice_source = "local"`。原站链接不是 QQ 音乐卡片，也不表示歌曲已在聊天内播放。
 
 网易云和 QQ 音乐的语音与音乐卡片模式：
 
@@ -118,13 +131,19 @@ QQ 音乐搜索仍须配置有效的 `qq.uin` 和 `qq.qqmusic_key`。播放直�
 
 #### 图文跳转卡
 
-设置 `music.play_mode = "link_card"` 后，网易云、QQ 音乐、汽水、B 站和酷狗均发送图文跳转卡，点击打开原站，不能在 QQ 内直接播放。QQ 搜索结果带专辑标识时，卡片会带上专辑封面。
+设置 `music.play_mode = "link_card"` 后，网易云、QQ 音乐、汽水、B 站和酷狗均发送图文跳转卡，点击打开原站，不能在 QQ 内直接播放；单独设置 B 站语音或视频时，B 站不跟随此模式。QQ 搜索结果带专辑标识时，卡片会带上专辑封面。
 
 插件构造 OneBot `json` 消息段，直接通过 `napcat.http_url` 发送，不使用 `music` 段、音乐卡片签名服务或音频缓存。该地址必须指向当前 QQ 账号所在的 NapCat 或 SnowLuma 的 **OneBot HTTP 服务**，并填写对应 `napcat.http_token`。直发消息不写入 MaiBot 聊天历史。此模式只改变发送方式，各平台的搜索和授权要求不变。
 
-### Voice 本地缓存
+### B 站发送方式
 
-`music.play_mode = "voice"` 且 `music.voice_source = "local"` 时，MaiBot 会先下载音频到 `cache_storage_dir`（网易云和 QQ 音乐为 MP3，汽水和 B 站为 M4A），再将 `cache_napcat_dir` 下的对应路径发送给 NapCat。请使用插件专用缓存目录。缓存命中会刷新使用时间；默认容量 1GB、有效期 24 小时。
+在 WebUI 的「B 站 → B 站发送方式」中单独选择**音频（语音）**或**视频**，也可保持**跟随音乐设置**，沿用全局发送方式。此选项只影响 B 站，适用于点歌命令、LLM 点歌和开启的自动链接解析。
+
+单独选择音频或视频时都会使用共享缓存，不受全局音频来源设置影响。视频模式只下载匿名可访问的完整公开 MP4，按指定分 P 发送视频消息，而不是视频链接。适配器必须支持视频段并能读取缓存；没有可用的完整 MP4 或发送失败时会报错，不改发语音或链接。
+
+### 音视频本地缓存
+
+使用本地缓存时，MaiBot 会先下载到 `cache_storage_dir`（网易云和 QQ 音乐语音为 MP3，汽水和 B 站语音为 M4A，B 站视频为 MP4），再将 `cache_napcat_dir` 下的对应路径发送给适配器。请使用插件专用缓存目录。缓存命中会刷新使用时间；默认容量 1GB、有效期 24 小时。
 
 MaiBot 和 NapCat 必须能读取同一份缓存文件：
 
@@ -198,7 +217,7 @@ volumes:
 
 ### 短链接解析
 
-解析短链使用不含平台登录凭据的直连客户端。首个请求及后续每次跳转必须属于该平台的已知主机，不会跟随跨平台或非白名单跳转。B站和汽水音轨也只从各自允许的 HTTPS CDN 下载。
+解析短链使用不含平台登录凭据的直连客户端。首个请求及后续每次跳转必须属于该平台的已知主机，不会跟随跨平台或非白名单跳转。B 站音视频和汽水音轨也只从各自允许的 HTTPS CDN 下载。
 
 ### NapCat 数据访问
 

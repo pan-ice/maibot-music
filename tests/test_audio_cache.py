@@ -13,6 +13,7 @@ import pytest
 _MP3_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413
 _MP3_DATA = _MP3_FRAME * 2
 _M4A_DATA = b"\x00\x00\x00\x14ftypM4A \x00\x00\x00\x00isom" + b"\x00\x00\x00\x0cmdatmp4a"
+_MP4_DATA = b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00isom" + b"\x00\x00\x00\x0cmdatavc1"
 
 
 def _build_cache(tmp_path: Path, handler: httpx.MockTransport, **kwargs: int) -> MusicAudioCache:
@@ -47,6 +48,32 @@ async def test_caches_public_bilibili_audio_as_m4a(tmp_path: Path) -> None:
         assert path.read_bytes() == _M4A_DATA
         assert cache.napcat_path(path) == "/shared/bilibili_BV1GJ411x7h7_2.m4a"
         await cache.release(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False], ids=["full-range", "partial-range"])
+async def test_bilibili_video_cache_accepts_only_complete_mp4(tmp_path: Path, complete: bool) -> None:
+    content = _MP4_DATA if complete else _MP4_DATA[:-1]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Referer"] == "https://www.bilibili.com/video/BV1GJ411x7h7/?p=2"
+        assert request.headers["Range"] == "bytes=0-"
+        headers = {"content-type": "video/mp4", "content-range": f"bytes 0-{len(content) - 1}/{len(_MP4_DATA)}"}
+        return httpx.Response(206, headers=headers, content=content)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
+                                max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
+        if complete:
+            path = await cache.get_or_download_bilibili_video("BV1GJ411x7h7:2", "https://cdn.bilivideo.com/video.mp4")
+            assert path.read_bytes() == _MP4_DATA
+            assert cache.napcat_path(path) == "/shared/bilibili_BV1GJ411x7h7_2.mp4"
+            await cache.release(path)
+        else:
+            with pytest.raises(AudioCacheError, match="未返回完整视频"):
+                await cache.get_or_download_bilibili_video("BV1GJ411x7h7:2", "https://cdn.bilivideo.com/video.mp4")
+            assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio

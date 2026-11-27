@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Literal, Tuple
 from urllib.parse import quote, urljoin, urlsplit
 
 import json
@@ -13,7 +13,7 @@ import re
 import httpx
 
 from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
-from .url_parser import is_platform_page, is_public_audio_url, parse_music_url, public_song_page
+from .url_parser import is_platform_page, is_public_media_url, parse_music_url, public_song_page
 
 PUBLIC_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
 _BILI_REFERER = "https://www.bilibili.com/"
@@ -212,9 +212,9 @@ class PublicMusicSources:
         if option.get("encrypt") is not False:
             return None
         audio_url = _text(option.get("url"))
-        return audio_url if is_public_audio_url(audio_url, "qishui") else None
+        return audio_url if is_public_media_url(audio_url, "qishui") else None
 
-    async def _bilibili_audio_url(self, song_id: str) -> str | None:
+    async def _bilibili_play_data(self, song_id: str, media_type: Literal["audio", "video"]) -> Dict[str, Any] | None:
         video_id, _, page_number = song_id.partition(":")
         video_key = {"bvid": video_id} if video_id.startswith("BV") else {"aid": video_id[2:]}
         headers = {"Referer": _BILI_REFERER}
@@ -227,6 +227,9 @@ class PublicMusicSources:
         video = _as_dict(detail.get("data"))
         if video.get("is_upower_exclusive") or video.get("is_chargeable_season"):
             return None
+        rights = _as_dict(video.get("rights"))
+        if media_type == "video" and (rights.get("pay") or rights.get("ugc_pay")):
+            return None
         if page_number:
             pages = video.get("pages")
             if not isinstance(pages, list):
@@ -238,14 +241,24 @@ class PublicMusicSources:
         if not isinstance(cid, int) or cid <= 0:
             return None
 
-        operation = "B站音轨"
+        operation = "B站公开 MP4 视频" if media_type == "video" else "B站音轨"
+        params = {**video_key, "cid": cid, "qn": 16}
+        if media_type == "video":
+            params.update(fnval=1, platform="html5")
+        else:
+            params["fnval"] = 16
         play = self._json(await self._get(
-            "https://api.bilibili.com/x/player/wbi/playurl", operation,
-            params={**video_key, "cid": cid, "fnval": 16, "qn": 16}, headers=headers,
+            "https://api.bilibili.com/x/player/wbi/playurl", operation, params=params, headers=headers,
         ), operation)
         if play.get("code") != 0:
             raise MusicAPIResponseError(f"{operation}请求失败: code={play.get('code')!r}")
-        tracks = _as_dict(_as_dict(play.get("data")).get("dash")).get("audio")
+        return _as_dict(play.get("data"))
+
+    async def _bilibili_audio_url(self, song_id: str) -> str | None:
+        play_data = await self._bilibili_play_data(song_id, "audio")
+        if play_data is None:
+            return None
+        tracks = _as_dict(play_data.get("dash")).get("audio")
         if not isinstance(tracks, list):
             return None
 
@@ -258,10 +271,23 @@ class PublicMusicSources:
             primary = track.get("baseUrl", track.get("base_url"))
             backups = track.get("backupUrl", track.get("backup_url"))
             for url in [primary, *(backups if isinstance(backups, list) else [])]:
-                if isinstance(url, str) and is_public_audio_url(url, "bilibili"):
+                if isinstance(url, str) and is_public_media_url(url, "bilibili"):
                     candidates.append(url)
         candidates.sort(key=lambda url: not (urlsplit(url).hostname or "").endswith(".bilivideo.com"))
         return candidates[0] if candidates else None
+
+    async def bilibili_video_url(self, song_id: str) -> str | None:
+        """返回所选分 P 的完整公开 MP4 地址，不拼接分段或试听内容。"""
+        if public_song_page("bilibili", song_id) is None:
+            raise ValueError("B站视频或分 P 标识无效")
+        play_data = await self._bilibili_play_data(song_id, "video")
+        if play_data is None or play_data.get("is_preview") or play_data.get("format") != "mp4":
+            return None
+        segments = play_data.get("durl")
+        if not isinstance(segments, list) or len(segments) != 1:
+            return None
+        url = _text(_as_dict(segments[0]).get("url"))
+        return url if is_public_media_url(url, "bilibili") else None
 
     async def resolve_short_url(self, url: str) -> str | None:
         """按平台校验首跳与每次跳转，只解析可识别的单曲链接。"""

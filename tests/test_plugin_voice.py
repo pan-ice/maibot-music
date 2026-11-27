@@ -271,8 +271,8 @@ async def test_on_load_uses_plugin_data_dir_for_error_log(
 async def test_send_voice_audio_uses_napcat_local_path(tmp_path: Path) -> None:
     plugin = object.__new__(MusicPlugin)
     plugin._audio_cache = FakeAudioCache(tmp_path / "163_123.mp3")
-    plugin._voice_send_condition = asyncio.Condition()
-    plugin._active_voice_sends = 0
+    plugin._media_send_condition = asyncio.Condition()
+    plugin._active_media_sends = 0
     plugin._stopping_audio_cache = False
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="local"),
@@ -314,8 +314,8 @@ async def test_send_voice_audio_uses_napcat_local_path(tmp_path: Path) -> None:
 async def test_qq_voice_uses_media_mid_from_song_detail() -> None:
     plugin = object.__new__(MusicPlugin)
     plugin._audio_cache = None
-    plugin._voice_send_condition = asyncio.Condition()
-    plugin._active_voice_sends = 0
+    plugin._media_send_condition = asyncio.Condition()
+    plugin._active_media_sends = 0
     plugin._stopping_audio_cache = False
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="remote"),
@@ -364,8 +364,8 @@ async def test_qq_voice_uses_media_mid_from_song_detail() -> None:
 async def test_qq_voice_resolves_media_mid_through_vkey_request() -> None:
     plugin = object.__new__(MusicPlugin)
     plugin._audio_cache = None
-    plugin._voice_send_condition = asyncio.Condition()
-    plugin._active_voice_sends = 0
+    plugin._media_send_condition = asyncio.Condition()
+    plugin._active_media_sends = 0
     plugin._stopping_audio_cache = False
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="remote"),
@@ -463,22 +463,22 @@ async def test_voice_send_uses_source_and_cache_snapshot() -> None:
     plugin = object.__new__(MusicPlugin)
     original_cache = object()
     plugin._audio_cache = original_cache
-    plugin._voice_send_condition = asyncio.Condition()
-    plugin._active_voice_sends = 0
+    plugin._media_send_condition = asyncio.Condition()
+    plugin._active_media_sends = 0
     plugin._stopping_audio_cache = False
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="remote"),
     )
 
-    voice_source, audio_cache = await plugin._acquire_voice_send()
+    voice_source, audio_cache = await plugin._acquire_media_send()
     plugin._plugin_config_instance.music.voice_source = "local"
     plugin._audio_cache = object()
 
     assert voice_source == "remote"
     assert audio_cache is original_cache
 
-    await plugin._release_voice_send()
-    assert plugin._active_voice_sends == 0
+    await plugin._release_media_send()
+    assert plugin._active_media_sends == 0
 
 
 @pytest.mark.asyncio
@@ -486,23 +486,23 @@ async def test_voice_send_waits_until_cache_gate_opens() -> None:
     plugin = object.__new__(MusicPlugin)
     cache = object()
     plugin._audio_cache = cache
-    plugin._voice_send_condition = asyncio.Condition()
-    plugin._active_voice_sends = 0
+    plugin._media_send_condition = asyncio.Condition()
+    plugin._active_media_sends = 0
     plugin._stopping_audio_cache = True
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="local"),
     )
 
-    acquire_task = asyncio.create_task(plugin._acquire_voice_send())
+    acquire_task = asyncio.create_task(plugin._acquire_media_send())
     await asyncio.sleep(0)
     assert not acquire_task.done()
 
-    async with plugin._voice_send_condition:
+    async with plugin._media_send_condition:
         plugin._stopping_audio_cache = False
-        plugin._voice_send_condition.notify_all()
+        plugin._media_send_condition.notify_all()
 
     assert await acquire_task == ("local", cache)
-    await plugin._release_voice_send()
+    await plugin._release_media_send()
 
 
 def _make_card_plugin(api: object) -> MusicPlugin:

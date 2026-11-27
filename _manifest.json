@@ -35,7 +35,8 @@
   ],
   "capabilities": [
     "send.text",
-    "send.custom"
+    "send.custom",
+    "llm.generate"
   ],
   "i18n": {
     "default_locale": "zh-CN",

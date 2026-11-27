@@ -804,6 +804,10 @@ class MusicSearchClient:
             return await self._public_sources.audio_url(platform, song_id)
         raise ValueError(f"不支持的平台或音频格式: {platform}")
 
+    async def get_bilibili_video_url(self, song_id: str) -> str | None:
+        """获取 B 站公开投稿或指定分 P 的 MP4 地址。"""
+        return await self._public_sources.bilibili_video_url(song_id)
+
     async def _get_netease_song_url(self, song_id: str, *, mp3_only: bool = False) -> str | None:
         """获取网易云音乐歌曲的播放 URL。
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import AsyncIterator, Callable, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Literal, Tuple
 from unittest.mock import AsyncMock, Mock
 
 import json
@@ -17,6 +17,7 @@ import pytest
 
 _TRACK_ID = "7682359221421754420"
 _BVID = "BV1GJ411x7h7"
+_BILI_MP4_URL = "https://cdn.bilivideo.com/video.mp4"
 _KUGOU_HASH = "A9916DF27CCC9B13CC8E90C97A3DCECC"
 
 
@@ -134,6 +135,59 @@ async def test_bilibili_audio_keeps_page_and_uses_bilibili_cdn() -> None:
 
 
 @pytest.mark.asyncio
+async def test_bilibili_video_requests_mp4_for_the_selected_part() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "cookie" not in request.headers
+        assert request.url.params["bvid"] == _BVID
+        if request.url.path.endswith("/view"):
+            return httpx.Response(200, json={"code": 0, "data": {"cid": 20, "pages": [{"page": 2, "cid": 21}]}})
+        assert request.url.params["cid"] == "21"
+        assert request.url.params["fnval"] == "1"
+        assert request.url.params["platform"] == "html5"
+        return httpx.Response(200, json={"code": 0, "data": {"format": "mp4", "durl": [{"url": _BILI_MP4_URL}]}})
+
+    async with _sources(handler) as sources:
+        assert await sources.bilibili_video_url(f"{_BVID}:2") == _BILI_MP4_URL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detail",
+    [{"is_upower_exclusive": True}, {"is_chargeable_season": True}, {"rights": {"ugc_pay": 1}}],
+    ids=["upower", "chargeable-season", "paid-video"],
+)
+async def test_bilibili_video_does_not_fetch_restricted_play_data(detail: Dict[str, Any]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/view")
+        return httpx.Response(200, json={"code": 0, "data": {"cid": 20, **detail}})
+
+    async with _sources(handler) as sources:
+        assert await sources.bilibili_video_url(_BVID) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("format_name", "preview", "urls"),
+    [
+        ("flv", 0, (_BILI_MP4_URL,)),
+        ("mp4", 1, (_BILI_MP4_URL,)),
+        ("mp4", 0, (_BILI_MP4_URL, _BILI_MP4_URL)),
+        ("mp4", 0, ("https://example.invalid/video.mp4",)),
+    ],
+    ids=["non-mp4", "preview", "split-video", "non-cdn-url"],
+)
+async def test_bilibili_video_requires_one_public_mp4(format_name: str, preview: int, urls: Tuple[str, ...]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        data = {"cid": 20} if request.url.path.endswith("/view") else {
+            "format": format_name, "is_preview": preview, "durl": [{"url": url} for url in urls],
+        }
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    async with _sources(handler) as sources:
+        assert await sources.bilibili_video_url(_BVID) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("encrypted", [True, False])
 async def test_qishui_only_returns_unencrypted_public_media(encrypted: bool) -> None:
     url = "https://cdn.douyinvod.com/public-audio"
@@ -216,9 +270,13 @@ async def test_command_can_process_bilibili_url_without_auto_parse() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bilibili_voice_sends_the_cached_m4a_reference() -> None:
+@pytest.mark.parametrize("override", [False, True], ids=["inherit", "separate-voice"])
+async def test_bilibili_voice_sends_the_cached_m4a_reference(override: bool) -> None:
     plugin = _plugin()
-    plugin._plugin_config_instance.music.play_mode = "voice"
+    music = plugin.config.music
+    music.play_mode = "link_card" if override else "voice"
+    music.voice_source = "remote" if override else "local"
+    plugin.config.bilibili.output_mode = "voice" if override else "inherit"
     url = "https://cdn.bilivideo.com/audio.m4s"
     reference = f"/shared/bilibili_{_BVID}.m4a"
     path = Path(f"bilibili_{_BVID}.m4a")
@@ -232,3 +290,62 @@ async def test_bilibili_voice_sends_the_cached_m4a_reference() -> None:
     plugin._api.get_song_url.assert_awaited_once_with(_BVID, "bilibili", "", mp3_only=False)
     plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": reference}, "stream")
     plugin._audio_cache.release.assert_awaited_once_with(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_mode", ["voice", "video"])
+async def test_bilibili_media_override_starts_shared_cache(tmp_path: Path, output_mode: Literal["voice", "video"]) -> None:
+    plugin = _plugin()
+    plugin.config.bilibili.output_mode = output_mode
+    plugin.config.music.cache_storage_dir = str(tmp_path / "cache")
+    plugin.config.music.voice_source = "remote"
+
+    try:
+        await plugin._start_audio_cache()
+        assert plugin._audio_cache is not None
+        assert plugin._audio_cache.storage_dir == tmp_path / "cache"
+    finally:
+        await plugin._stop_audio_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_tool", [False, True], ids=["command", "tool"])
+@pytest.mark.parametrize("has_mp4", [True, False], ids=["available", "missing-mp4"])
+async def test_bilibili_video_mode_sends_video_or_reports_failure(use_tool: bool, has_mp4: bool) -> None:
+    plugin = _plugin()
+    plugin.config.bilibili.output_mode = "video"
+    plugin.config.music.play_mode = "link_card"
+    song_id = f"{_BVID}:2"
+    song = SongInfo(song_id, "音乐视频", "", "", "bilibili")
+    path = Path(f"bilibili_{_BVID}_2.mp4")
+    reference = f"/shared/{path.name}"
+    plugin._api = SimpleNamespace(
+        search=AsyncMock(return_value=[song]),
+        get_bilibili_video_url=AsyncMock(return_value=_BILI_MP4_URL if has_mp4 else None),
+    )
+    plugin._audio_cache = SimpleNamespace(
+        get_or_download_bilibili_video=AsyncMock(return_value=path),
+        napcat_path=Mock(return_value=reference),
+        release=AsyncMock(),
+    )
+    plugin.ctx.send.custom = AsyncMock(return_value=True)
+
+    if use_tool:
+        result = await plugin.handle_search_music(query="音乐视频", platform="B站", stream_id="stream")
+        assert ("已发送B站视频" if has_mp4 else "未能发送B站视频") in result["content"]
+        plugin.ctx.send.text.assert_not_awaited()
+    else:
+        link = f"https://www.bilibili.com/video/{_BVID}/?p=2"
+        result = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 B站 {link}")
+        assert result[0] is has_mp4
+        if not has_mp4:
+            plugin.ctx.send.text.assert_awaited_once_with("B 站视频未发送：B 站未提供完整的公开 MP4 视频", "stream")
+
+    plugin._api.get_bilibili_video_url.assert_awaited_once_with(song_id)
+    if has_mp4:
+        plugin._audio_cache.get_or_download_bilibili_video.assert_awaited_once_with(song_id, _BILI_MP4_URL)
+        plugin.ctx.send.custom.assert_awaited_once_with("videourl", {"url": reference}, "stream")
+        plugin._audio_cache.release.assert_awaited_once_with(path)
+    else:
+        plugin._audio_cache.get_or_download_bilibili_video.assert_not_awaited()
+        plugin.ctx.send.custom.assert_not_awaited()
