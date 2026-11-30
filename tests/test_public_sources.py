@@ -4,11 +4,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Dict, Literal, Tuple
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import json
 
-from maibot_music_test_target.music_models import MusicPlatformUnavailable, SongInfo
+from maibot_music_test_target.music_models import BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
 from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
 from maibot_music_test_target.public_sources import PublicMusicSources
 from maibot_music_test_target.url_parser import parse_music_url, public_song_page
@@ -18,18 +18,28 @@ import pytest
 _TRACK_ID = "7682359221421754420"
 _BVID = "BV1GJ411x7h7"
 _BILI_MP4_URL = "https://cdn.bilivideo.com/video.mp4"
+_BILI_AUDIO_URL = "https://cdn.bilivideo.com/audio.m4s"
+_BILI_SESSDATA = "test-session%2C123%2Cvalue"
 _KUGOU_HASH = "A9916DF27CCC9B13CC8E90C97A3DCECC"
 
 
 @asynccontextmanager
 async def _sources(
-    handler: Callable[[httpx.Request], httpx.Response], *, qishui_url: str = "", qishui_key: str = "",
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    qishui_url: str = "",
+    qishui_key: str = "",
+    bilibili_sessdata: str = "",
 ) -> AsyncIterator[PublicMusicSources]:
-    sources = PublicMusicSources(3, qishui_url, qishui_key)
-    await sources.close()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sources._client = client
+    client_class = httpx.AsyncClient
+    with patch.object(httpx, "AsyncClient", side_effect=lambda **kwargs: client_class(
+        transport=httpx.MockTransport(handler), **kwargs,
+    )):
+        sources = PublicMusicSources(3, qishui_url, qishui_key, bilibili_sessdata=bilibili_sessdata)
+    try:
         yield sources
+    finally:
+        await sources.close()
 
 
 @pytest.mark.parametrize(("url", "expected"), [
@@ -151,18 +161,92 @@ async def test_bilibili_video_requests_mp4_for_the_selected_part() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("media_type", ["audio", "video"])
 @pytest.mark.parametrize(
-    "detail",
-    [{"is_upower_exclusive": True}, {"is_chargeable_season": True}, {"rights": {"ugc_pay": 1}}],
-    ids=["upower", "chargeable-season", "paid-video"],
+    ("detail", "sessdata", "reason"),
+    [
+        ({"is_upower_exclusive": True, "is_upower_play": False}, "", "请填写.*SESSDATA"),
+        ({"is_upower_exclusive": True, "is_upower_play": False}, _BILI_SESSDATA, "未确认.*观看权限"),
+        ({"is_upower_exclusive": True}, _BILI_SESSDATA, "未确认.*观看权限"),
+        ({"is_chargeable_season": True}, _BILI_SESSDATA, "暂不支持"),
+        ({"rights": {"ugc_pay": 1}}, _BILI_SESSDATA, "暂不支持"),
+    ],
+    ids=["missing-cookie", "no-entitlement", "missing-entitlement-flag", "chargeable-season", "paid-video"],
 )
-async def test_bilibili_video_does_not_fetch_restricted_play_data(detail: Dict[str, Any]) -> None:
+async def test_bilibili_does_not_fetch_restricted_play_data_without_permission(
+    media_type: str, detail: Dict[str, Any], sessdata: str, reason: str,
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/view")
+        assert request.headers.get("Cookie") == (f"SESSDATA={sessdata}" if sessdata else None)
         return httpx.Response(200, json={"code": 0, "data": {"cid": 20, **detail}})
 
-    async with _sources(handler) as sources:
-        assert await sources.bilibili_video_url(_BVID) is None
+    async with _sources(handler, bilibili_sessdata=sessdata) as sources:
+        with pytest.raises(BilibiliAccessError, match=reason) as error:
+            if media_type == "audio":
+                await sources.audio_url("bilibili", _BVID)
+            else:
+                await sources.bilibili_video_url(_BVID)
+        assert _BILI_SESSDATA not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_type", ["audio", "video"])
+@pytest.mark.parametrize("preview", [False, True], ids=["full", "preview"])
+async def test_bilibili_fetches_only_full_media_for_the_authorized_part(media_type: str, preview: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.scheme == "https"
+        assert request.url.host == "api.bilibili.com"
+        assert request.headers["Cookie"] == f"SESSDATA={_BILI_SESSDATA}"
+        assert request.url.params["bvid"] == _BVID
+        if request.url.path.endswith("/view"):
+            data = {
+                "cid": 20, "pages": [{"page": 2, "cid": 21}],
+                "is_upower_exclusive": True, "is_upower_play": True, "is_upower_preview": True,
+            }
+        else:
+            assert request.url.params["cid"] == "21"
+            assert request.url.params["fnval"] == ("1" if media_type == "video" else "16")
+            data = {
+                "format": "mp4", "durl": [{"url": _BILI_MP4_URL}], "is_preview": preview,
+                "dash": {"audio": [{"mimeType": "audio/mp4", "baseUrl": _BILI_AUDIO_URL}]},
+            }
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    async with _sources(handler, bilibili_sessdata=f"SESSDATA={_BILI_SESSDATA}") as sources:
+        song_id = f"{_BVID}:2"
+        request = sources.audio_url("bilibili", song_id) if media_type == "audio" else sources.bilibili_video_url(song_id)
+        if preview:
+            with pytest.raises(BilibiliAccessError, match="试看流"):
+                await request
+        else:
+            assert await request == (_BILI_AUDIO_URL if media_type == "audio" else _BILI_MP4_URL)
+
+
+@pytest.mark.asyncio
+async def test_bilibili_cookie_is_not_forwarded_on_redirects_or_sent_to_public_clients() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bilibili.com":
+            assert request.url.path.endswith("/view")
+            assert request.headers["Cookie"] == f"SESSDATA={_BILI_SESSDATA}"
+            return httpx.Response(302, headers={
+                "Location": "https://example.invalid/redirect",
+                "Set-Cookie": "bili_session=private; Domain=.bilibili.com; Path=/; Secure",
+            })
+        assert "cookie" not in request.headers
+        if request.url.host == "search.bilibili.com":
+            return httpx.Response(200, text='<div class="search-empty"></div>')
+        if request.url.host == "b23.tv":
+            return httpx.Response(302, headers={"Location": f"https://www.bilibili.com/video/{_BVID}/"})
+        assert request.url.host == "music-gateway.test"
+        return httpx.Response(200, json={"code": 0, "data": {"list": []}})
+
+    async with _sources(handler, bilibili_sessdata=_BILI_SESSDATA, qishui_url="https://music-gateway.test") as sources:
+        with pytest.raises(MusicAPIResponseError, match="HTTP 302"):
+            await sources.bilibili_video_url(_BVID)
+        assert await sources.search("测试", "bilibili", 5) == []
+        assert await sources.resolve_short_url("https://b23.tv/public") == f"https://www.bilibili.com/video/{_BVID}/"
+        assert await sources.search("测试", "qishui", 5) == []
 
 
 @pytest.mark.asyncio
@@ -217,7 +301,7 @@ def _plugin() -> MusicPlugin:
     ("酷", "kugou"), ("KG", "kugou"),
     ("WY", "163"), ("WYY", "163"), ("NCM", "163"), ("QQ", "qq"),
 ])
-async def test_platform_aliases_work_in_command_tool_and_default_config(alias: str, platform: str) -> None:
+async def test_platform_aliases_work_in_command_and_tool(alias: str, platform: str) -> None:
     plugin = _plugin()
     search = AsyncMock(return_value=[])
     plugin._api = SimpleNamespace(search=search)
@@ -229,13 +313,11 @@ async def test_platform_aliases_work_in_command_tool_and_default_config(alias: s
     await plugin.handle_search_music(query="晴天", platform=alias, stream_id="stream")
     search.assert_awaited_once_with("晴天", platform, limit=5)
 
-    plugin._plugin_config_instance.music.default_platform = alias
-    assert plugin._resolve_platform() == platform
-
-
 @pytest.mark.asyncio
 async def test_platform_alias_does_not_match_song_title_prefix() -> None:
     plugin = _plugin()
+    plugin.config.netease.MUSIC_U = "test-cookie"
+    plugin.config.music.platform_priority = ["163"]
     search = AsyncMock(return_value=[])
     plugin._api = SimpleNamespace(search=search)
 
@@ -339,7 +421,7 @@ async def test_bilibili_video_mode_sends_video_or_reports_failure(use_tool: bool
         result = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 B站 {link}")
         assert result[0] is has_mp4
         if not has_mp4:
-            plugin.ctx.send.text.assert_awaited_once_with("B 站视频未发送：B 站未提供完整的公开 MP4 视频", "stream")
+            plugin.ctx.send.text.assert_awaited_once_with("B 站视频未发送：B 站未提供完整的 MP4 视频", "stream")
 
     plugin._api.get_bilibili_video_url.assert_awaited_once_with(song_id)
     if has_mp4:
@@ -349,3 +431,37 @@ async def test_bilibili_video_mode_sends_video_or_reports_failure(use_tool: bool
     else:
         plugin._audio_cache.get_or_download_bilibili_video.assert_not_awaited()
         plugin.ctx.send.custom.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["voice", "video"])
+@pytest.mark.parametrize("is_link", [False, True], ids=["keyword", "link"])
+@pytest.mark.parametrize("use_tool", [False, True], ids=["command", "tool"])
+async def test_bilibili_playback_access_failure_explains_sessdata_without_sending_media(
+    mode: Literal["voice", "video"], is_link: bool, use_tool: bool,
+) -> None:
+    plugin = _plugin()
+    plugin.config.bilibili.output_mode = mode
+    reason = "该 B 站投稿为充电专属，请填写具备观看权限的账号 SESSDATA。"
+    plugin._api = SimpleNamespace(
+        search=AsyncMock(return_value=[SongInfo(_BVID, "音乐视频", "", "", "bilibili")]),
+        get_bilibili_video_url=AsyncMock(side_effect=BilibiliAccessError(reason)),
+        get_song_url=AsyncMock(side_effect=BilibiliAccessError(reason)),
+    )
+    plugin._audio_cache = SimpleNamespace(get_or_download=AsyncMock(), get_or_download_bilibili_video=AsyncMock())
+    plugin.ctx.send.custom = AsyncMock()
+    query = f"https://www.bilibili.com/video/{_BVID}/" if is_link else "音乐视频"
+
+    if use_tool:
+        result = await plugin.handle_search_music(query=query, platform="B站", stream_id="stream")
+        assert reason in result["content"]
+        plugin.ctx.send.text.assert_not_awaited()
+    else:
+        sent, _receipt, _handled = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 B站 {query}")
+        assert not sent
+        plugin.ctx.send.text.assert_awaited_once()
+        assert reason in plugin.ctx.send.text.await_args.args[0]
+    assert plugin._api.search.await_count == (0 if is_link else 1)
+    plugin._audio_cache.get_or_download.assert_not_awaited()
+    plugin._audio_cache.get_or_download_bilibili_video.assert_not_awaited()
+    plugin.ctx.send.custom.assert_not_awaited()

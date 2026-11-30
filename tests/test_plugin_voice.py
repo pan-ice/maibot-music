@@ -75,7 +75,7 @@ async def test_search_protocol_error_logs_reason_without_traceback() -> None:
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(default_platform="163", search_limit=5),
+        music=types.SimpleNamespace(platform_priority=["163"], search_limit=5),
     )
     logger = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._ctx = types.SimpleNamespace(
@@ -97,12 +97,12 @@ async def test_search_protocol_error_logs_reason_without_traceback() -> None:
     assert success is False
     assert message == "搜索歌曲时出错，请稍后再试"
     logger.error.assert_called_once_with(
-        "音乐搜索失败: %s",
+        "音乐搜索失败(%s): %s", "163",
         api.search.side_effect,
     )
     logger.exception.assert_not_called()
     error_log.error.assert_called_once_with(
-        "音乐搜索失败: %s",
+        "音乐搜索失败(%s): %s", "163",
         api.search.side_effect.diagnostic_message(),
     )
     error_log.exception.assert_not_called()
@@ -115,7 +115,7 @@ async def test_unexpected_search_error_keeps_traceback_logging() -> None:
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(default_platform="163", search_limit=5),
+        music=types.SimpleNamespace(platform_priority=["163"], search_limit=5),
     )
     logger = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._ctx = types.SimpleNamespace(
@@ -129,7 +129,7 @@ async def test_unexpected_search_error_keeps_traceback_logging() -> None:
 
     assert success is False
     logger.error.assert_not_called()
-    logger.exception.assert_called_once_with("音乐搜索异常: %s", "测试")
+    logger.exception.assert_called_once_with("音乐搜索异常(%s): %s", "163", "测试")
     error_log.error.assert_not_called()
     error_log.exception.assert_called_once_with(
         "音乐搜索异常: platform=%s query=%r error=%r",
@@ -145,7 +145,7 @@ async def test_tool_search_protocol_errors_log_reasons_without_traceback() -> No
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(default_platform="163", search_limit=5),
+        music=types.SimpleNamespace(platform_priority=["163", "qq"], search_limit=5),
     )
     logger = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._ctx = types.SimpleNamespace(logger=logger)
@@ -181,7 +181,7 @@ async def test_music_card_search_protocol_error_logs_reason_without_traceback() 
         music=types.SimpleNamespace(
             auto_parse_card=True,
             auto_parse_url=False,
-            default_platform="163",
+            platform_priority=["163"],
             command_prefix="/",
         ),
     )
@@ -204,10 +204,10 @@ async def test_music_card_search_protocol_error_logs_reason_without_traceback() 
     )
 
     assert result == {"action": "continue"}
-    logger.error.assert_called_once_with("音乐卡片搜索失败: %s", api.search.side_effect)
+    logger.error.assert_called_once_with("音乐搜索失败(%s): %s", "163", api.search.side_effect)
     logger.exception.assert_not_called()
     error_log.error.assert_called_once_with(
-        "音乐卡片搜索失败(%s): %s",
+        "音乐搜索失败(%s): %s",
         "163",
         api.search.side_effect.diagnostic_message(),
     )

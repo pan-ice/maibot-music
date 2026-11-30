@@ -1,15 +1,17 @@
 [plugin]
 enabled = true
-config_version = "1.11.0"
+config_version = "1.15.0"
 
 [music]
-default_platform = "163"   # 163 / qq / qishui / bilibili / kugou
+platform_priority = []   # 示例：["qq", "163"]；仅可加入已填写 Cookie 的平台，未加入的不自动搜索
 command_prefix = "/"   # 命令前缀，如 / 或 #
 auto_parse_url = true
 auto_parse_bilibili_url = false   # 默认不自动响应普通 B 站视频分享
 auto_parse_card = true
 search_limit = 5
 preferred_artists = []
+artist_aliases = []   # 示例：[{name = "常用署名", aliases = ["英文名", "艺名"]}]
+fuzzy_artist_matching = true
 auto_select_first = false   # 多首结果时跳过选歌阶段，直接发送第一首
 llm_select_song = false
 play_mode = "card"   # voice(语音) / card(音乐卡片或原站链接) / link_card(图文跳转卡)
@@ -30,6 +32,14 @@ csrf_token = ""     # __csrf CSRF 令牌，与 MUSIC_U 配对
 uin = ""                # QQ音乐登录账号，搜索必需
 qqmusic_key = ""        # QQ音乐登录凭证，搜索必需，账号权益影响可播放范围
 
+[qishui]
+search_api_url = ""  # 自建 SodaServer 的基础地址；留空时可以解析单曲链接，不能按关键词搜索
+search_api_key = ""  # SodaServer X-Server-Key，未开启鉴权可留空
+
+[bilibili]
+sessdata = ""  # B 站 Cookie 中的 SESSDATA；充电专属须使用已有观看权的账号
+output_mode = "inherit"
+
 [card_sign]
 url = ""               # 共用的可信卡片签名接口完整 HTTP(S) 地址
 token = ""             # 签名接口的 Bearer Token；未启用鉴权可留空
@@ -38,10 +48,3 @@ sign_link_cards = false  # 仅在签名接口支持 type=ark 时开启图文跳�
 [napcat]
 http_url = "http://127.0.0.1:9999"   # NapCat 或 SnowLuma 的 OneBot HTTP 地址，用于读取原始消息和发送卡片
 http_token = ""                      # OneBot HTTP 访问令牌（未启用鉴权可留空）
-
-[qishui]
-search_api_url = ""  # 自建 SodaServer 的基础地址；留空时可以解析单曲链接，不能按关键词搜索
-search_api_key = ""  # SodaServer X-Server-Key，未开启鉴权可留空
-
-[bilibili]
-output_mode = "inherit"

@@ -93,7 +93,7 @@ async def test_link_card_tool_reports_send_result_without_retrying(sent: bool) -
 
     result = await plugin.handle_search_music(query="晴天", platform="qq", stream_id="stream")
 
-    assert ("已发送QQ音乐图文跳转卡" if sent else "图文跳转卡发送失败") in result["content"]
+    assert ("已发送QQ音乐图文跳转卡" if sent else "未能发送QQ音乐图文跳转卡") in result["content"]
     assert "已播放" not in result["content"]
     api.napcat_send_message.assert_awaited_once()
     plugin.ctx.send.text.assert_not_awaited()

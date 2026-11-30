@@ -78,7 +78,7 @@ async def test_search_qq_requires_complete_login_credentials(
     client = make_client()
     client._qq_cookie = qq_cookie
 
-    with pytest.raises(MusicAPIResponseError) as exc_info:
+    with pytest.raises(_MODULE.MusicPlatformUnavailable) as exc_info:
         await client.search_qq("测试")
 
     assert str(exc_info.value) == f"QQ音乐搜索需要登录，缺少配置: {expected_missing}"
@@ -96,7 +96,7 @@ async def test_search_netease_parses_valid_response() -> None:
                     {
                         "id": 123,
                         "name": "测试歌曲",
-                        "artists": [{"name": "测试歌手"}],
+                        "artists": [{"name": "Artist, Jr."}, {"name": "测试歌手"}],
                         "album": {"name": "测试专辑"},
                     }
                 ]
@@ -108,7 +108,8 @@ async def test_search_netease_parses_valid_response() -> None:
 
     assert len(results) == 1
     assert results[0].song_id == "123"
-    assert results[0].artists == "测试歌手"
+    assert results[0].artists == "Artist, Jr., 测试歌手"
+    assert results[0].artist_names == ("Artist, Jr.", "测试歌手")
     client._netease_client.get.assert_awaited_once_with(
         "https://music.163.com/api/search/get/web",
         params={"s": "测试", "type": "1", "limit": "3", "offset": "0"},
@@ -402,6 +403,7 @@ async def test_search_qq_extracts_media_mid() -> None:
     assert len(results) == 1
     assert results[0].song_id == "song-mid"
     assert results[0].media_id == "media-mid"
+    assert results[0].artist_names == ("测试歌手",)
     client._qq_client.post.assert_awaited_once()
     req_data = client._qq_client.post.await_args.kwargs["json"]
     assert req_data["loginUin"] == "1234567890"

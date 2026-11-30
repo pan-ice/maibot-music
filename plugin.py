@@ -2,23 +2,29 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Mapping, Tuple
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, FrozenSet, Iterator, List, Literal, Mapping, Tuple
+
+from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
+from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
+from pydantic import ConfigDict, field_validator, model_validator
 
 import asyncio
 import json
 import re
 import time
 
-from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
-from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
-
+from .artist_matching import ArtistMatch, match_artist, match_credits
 from .audio_cache import AudioCacheError, MusicAudioCache
 from .card_signer import CardSigner
 from .error_log import PluginErrorLog
 from .music_api import MusicSearchClient
-from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
+from .music_models import BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo, normalized_song_text
 from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, PUBLIC_PLATFORMS, normalize_platform
+from .public_sources import normalize_bilibili_sessdata
 from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page, qq_album_cover_url
+
+_DEFAULT_SEARCH_LIMIT = 5
 
 
 def _build_link_card(song: SongInfo, url: str) -> Dict[str, Any]:
@@ -44,7 +50,32 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.11.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.15.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+
+
+class ArtistAliasConfig(PluginConfigBase):
+    """同一歌手在不同来源中的多个署名。"""
+
+    name: str = Field(
+        default="", description="歌手主名", json_schema_extra={"placeholder": "填写一个常用署名"},
+    )
+    aliases: List[str] = Field(
+        default_factory=list, description="该歌手的其他署名",
+        json_schema_extra={"label": "别名", "placeholder": "输入繁简写法、英文名或艺名，按回车添加"},
+    )
+
+
+def _artist_alias_index(groups: List[ArtistAliasConfig]) -> Dict[str, str]:
+    index = {}
+    for group in groups:
+        primary = normalized_song_text(group.name)
+        names = {primary, *(normalized_song_text(alias) for alias in group.aliases)}
+        if "" in names or len(names) < 2:
+            raise ValueError("每组歌手别名须填写主名和至少一个不同的非空别名")
+        if not names.isdisjoint(index):
+            raise ValueError("同一歌手写法不能出现在多组别名中，请把同一歌手的名字放进一组")
+        index.update(dict.fromkeys(names, primary))
+    return index
 
 
 class MusicConfig(PluginConfigBase):
@@ -54,12 +85,14 @@ class MusicConfig(PluginConfigBase):
     __ui_icon__ = "music"
     __ui_order__ = 1
 
-    default_platform: str = Field(
-        default="163",
-        description="默认音乐平台: 163、qq、qishui(汽水)、bilibili(B站)、kugou(酷狗)",
+    platform_priority: List[Literal["163", "qq", "bilibili"]] = Field(
+        default_factory=list,
+        description="未指定平台时只按此顺序搜索和换源；留空则不搜索",
         json_schema_extra={
-            "label": "默认点歌平台",
-            "hint": "可填写 163（网易云）、qq（QQ 音乐）、汽水、B站或酷狗，也支持平台简写。",
+            "label": "点歌平台优先级",
+            "hint": "保存平台 Cookie 后重新打开本页，再添加平台并拖动排序。未加入的平台不会自动搜索。",
+            "placeholder": "选择已填写 Cookie 的平台",
+            "i18n": {"zh-CN": {"choice:163": "网易云音乐", "choice:qq": "QQ 音乐", "choice:bilibili": "B 站"}},
         },
     )
     command_prefix: str = Field(
@@ -79,7 +112,7 @@ class MusicConfig(PluginConfigBase):
         json_schema_extra={"label": "自动解析音乐卡片"},
     )
     search_limit: int = Field(
-        default=5, description="搜索结果数量",
+        default=_DEFAULT_SEARCH_LIMIT, description="搜索结果数量",
         json_schema_extra={"label": "搜索结果数量"},
     )
     preferred_artists: List[str] = Field(
@@ -89,6 +122,21 @@ class MusicConfig(PluginConfigBase):
             "label": "偏好歌手",
             "placeholder": "输入完整歌手名",
             "hint": "可添加多个歌手；留空则保持平台原顺序。",
+        },
+    )
+    artist_aliases: List[ArtistAliasConfig] = Field(
+        default_factory=list,
+        description="同一歌手的多种署名，用于偏好排序与换源匹配",
+        json_schema_extra={
+            "label": "歌手别名",
+            "hint": "每组只填同一歌手的完整名字；繁简、英文名或艺名均可，不要把不同歌手放在一起。",
+        },
+    )
+    fuzzy_artist_matching: bool = Field(
+        default=True, description="自动匹配歌手的简繁、标点和相近拼写",
+        json_schema_extra={
+            "label": "歌手名模糊匹配",
+            "hint": "用于歌手偏好和换源。关闭后只使用精确歌手名和已配置别名，不放宽歌名或版本要求。",
         },
     )
     auto_select_first: bool = Field(
@@ -161,6 +209,12 @@ class MusicConfig(PluginConfigBase):
         json_schema_extra={"label": "媒体下载超时（秒）"},
     )
 
+    @field_validator("artist_aliases")
+    @classmethod
+    def validate_artist_aliases(cls, groups: List[ArtistAliasConfig]) -> List[ArtistAliasConfig]:
+        _artist_alias_index(groups)
+        return groups
+
 
 class NeteaseConfig(PluginConfigBase):
     """网易云音乐配置。"""
@@ -205,7 +259,7 @@ class CardSignConfig(PluginConfigBase):
 
     __ui_label__ = "卡片签名"
     __ui_icon__ = "key"
-    __ui_order__ = 4
+    __ui_order__ = 6
 
     url: str = Field(
         default="", description="可信卡片签名接口的完整 HTTP(S) 地址",
@@ -228,7 +282,7 @@ class NapCatConfig(PluginConfigBase):
 
     __ui_label__ = "OneBot HTTP 接口"
     __ui_icon__ = "server"
-    __ui_order__ = 5
+    __ui_order__ = 7
 
     http_url: str = Field(
         default="http://127.0.0.1:9999",
@@ -247,7 +301,7 @@ class QishuiConfig(PluginConfigBase):
 
     __ui_label__ = "汽水音乐"
     __ui_icon__ = "music"
-    __ui_order__ = 6
+    __ui_order__ = 4
 
     search_api_url: str = Field(
         default="", description="自建 SodaServer 基础地址，留空时只支持单曲链接",
@@ -260,42 +314,89 @@ class QishuiConfig(PluginConfigBase):
 
 
 class BilibiliConfig(PluginConfigBase):
-    """B 站公开投稿的发送设置。"""
+    """B 站登录与投稿发送设置。"""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     __ui_label__ = "B 站"
     __ui_icon__ = "video"
-    __ui_order__ = 7
+    __ui_order__ = 5
 
+    sessdata: str = Field(
+        default="", repr=False, description="B 站登录 Cookie 中的 SESSDATA",
+        json_schema_extra={
+            "label": "登录凭证（SESSDATA）", "input_type": "password",
+            "hint": "仅填写 SESSDATA 的值。充电专属要求账号已有观看权；留空仍可处理公开投稿。",
+        },
+    )
     output_mode: Literal["inherit", "voice", "video"] = Field(
         default="inherit",
         description="B 站发送方式：跟随音乐设置、语音或视频",
         json_schema_extra={
             "label": "B 站发送方式",
-            "hint": "单独选择语音或视频时使用共享缓存，仅处理公开投稿。",
+            "hint": "单独选择语音或视频时使用共享缓存；充电专属须经 B 站确认有观看权。",
             "i18n": {
                 "zh-CN": {"choice:inherit": "跟随音乐设置", "choice:voice": "音频（语音）", "choice:video": "视频"},
             },
         },
     )
 
+    @field_validator("sessdata")
+    @classmethod
+    def validate_sessdata(cls, value: str) -> str:
+        return normalize_bilibili_sessdata(value)
+
+
+def _cookie_platforms(music_u: str, uin: str, qqmusic_key: str, sessdata: str) -> List[str]:
+    platforms = []
+    if music_u.strip():
+        platforms.append("163")
+    if uin.strip() and qqmusic_key.strip():
+        platforms.append("qq")
+    if sessdata:
+        platforms.append("bilibili")
+    return platforms
+
 
 class MusicPluginConfig(PluginConfigBase):
     """音乐插件配置。"""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     music: MusicConfig = Field(default_factory=MusicConfig)
     netease: NeteaseConfig = Field(default_factory=NeteaseConfig)
     qq: QQMusicConfig = Field(default_factory=QQMusicConfig)
-    card_sign: CardSignConfig = Field(default_factory=CardSignConfig)
-    napcat: NapCatConfig = Field(default_factory=NapCatConfig)
     qishui: QishuiConfig = Field(default_factory=QishuiConfig)
     bilibili: BilibiliConfig = Field(default_factory=BilibiliConfig)
+    card_sign: CardSignConfig = Field(default_factory=CardSignConfig)
+    napcat: NapCatConfig = Field(default_factory=NapCatConfig)
+
+    @model_validator(mode="after")
+    def validate_platform_priority(self) -> MusicPluginConfig:
+        priority = self.music.platform_priority
+        if len(priority) != len(set(priority)):
+            raise ValueError("点歌平台优先级中不能重复添加同一平台")
+        available = _cookie_platforms(self.netease.MUSIC_U, self.qq.uin, self.qq.qqmusic_key, self.bilibili.sessdata)
+        for platform in priority:
+            if platform not in available:
+                fields = {"163": "MUSIC_U", "qq": "uin 和 qqmusic_key", "bilibili": "SESSDATA"}[platform]
+                raise ValueError(f"请填写{PLATFORM_NAMES[platform]}的 {fields}，或将该平台从点歌平台优先级中移除")
+        return self
 
 
 # ===== 待选状态 =====
 
 # 待选状态过期时间（秒）
 _PENDING_TTL = 300
+
+
+@dataclass
+class _SongSearch:
+    query: str
+    explicit_platform: str | None
+    results: List[SongInfo]
+    limit: int
 
 
 # ===== 插件主类 =====
@@ -316,14 +417,16 @@ class MusicPlugin(MaiBotPlugin):
         self._media_send_condition = asyncio.Condition()
         self._active_media_sends = 0
         self._stopping_audio_cache = False
-        # key: stream_id（等于消息的 session_id）, value: (结果列表, 平台, 创建时间戳)
-        self._pending_choices: dict[str, tuple[list[SongInfo], str, float]] = {}
+        # key: stream_id（等于消息的 session_id）, value: (本次搜索, 创建时间戳)
+        self._pending_choices: Dict[str, Tuple[_SongSearch, float]] = {}
         self._pending_lock = asyncio.Lock()
+        self._webui_priority_choices: List[str] = []
         # QQ 直连 OneBot 的目标缓存: stream_id -> {"group_id": ...} 或 {"user_id": ...}
         self._qq_direct_targets: dict[str, dict[str, str]] = {}
 
     def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> Tuple[Dict[str, Any], bool]:
-        """将旧版 QQ 签名地址和令牌一并迁到独立配置节。"""
+        """迁移旧版 QQ 签名配置，并为本次 WebUI 配置检查生成可选平台。"""
+        migrated = {}
         if config_data is not None and "card_sign" not in config_data:
             qq = config_data.get("qq")
             if isinstance(qq, Mapping):
@@ -333,14 +436,25 @@ class MusicPlugin(MaiBotPlugin):
                     if legacy_field in qq
                 }
                 if migrated:
-                    normalized, _ = super().normalize_plugin_config({**config_data, "card_sign": migrated})
-                    return normalized, True
-        return super().normalize_plugin_config(config_data)
+                    config_data = {**config_data, "card_sign": migrated}
+        normalized, changed = super().normalize_plugin_config(config_data)
+        self._webui_priority_choices = _cookie_platforms(
+            normalized["netease"]["MUSIC_U"], normalized["qq"]["uin"], normalized["qq"]["qqmusic_key"],
+            normalized["bilibili"]["sessdata"],
+        )
+        return normalized, changed or bool(migrated)
+
+    def get_webui_config_schema(self, **plugin_info: str) -> Dict[str, Any]:
+        schema = super().get_webui_config_schema(**plugin_info)
+        priority = schema["sections"]["music"]["fields"]["platform_priority"]
+        priority["choices"] = self._webui_priority_choices.copy()
+        priority["disabled"] = not self._webui_priority_choices
+        return schema
 
     def _clean_expired_pending(self) -> None:
         """清理已过期的待选状态。"""
         now = time.monotonic()
-        expired = [sid for sid, (_, _, ts) in self._pending_choices.items() if now - ts > _PENDING_TTL]
+        expired = [sid for sid, (_, ts) in self._pending_choices.items() if now - ts > _PENDING_TTL]
         for sid in expired:
             del self._pending_choices[sid]
 
@@ -366,6 +480,7 @@ class MusicPlugin(MaiBotPlugin):
                 napcat_token=self.config.napcat.http_token,
                 qishui_search_url=self.config.qishui.search_api_url,
                 qishui_search_key=self.config.qishui.search_api_key,
+                bilibili_sessdata=self.config.bilibili.sessdata,
             )
         return self._api
 
@@ -469,16 +584,8 @@ class MusicPlugin(MaiBotPlugin):
             except Exception:
                 self.ctx.logger.exception("清理音乐缓存失败")
 
-    def _resolve_platform(self, platform: str = "") -> str:
-        """解析音乐平台，优先使用传入值，否则使用配置默认值。
-
-        Args:
-            platform: 传入的平台标识。
-
-        Returns:
-            有效的平台标识。
-        """
-        return normalize_platform(platform) or normalize_platform(self.config.music.default_platform) or "163"
+    def _search_platforms(self, explicit_platform: str | None) -> List[str]:
+        return [explicit_platform] if explicit_platform else list(self.config.music.platform_priority)
 
     def _format_results(self, results: list[SongInfo]) -> str:
         """将搜索结果格式化为供用户选择的文本。
@@ -698,7 +805,7 @@ class MusicPlugin(MaiBotPlugin):
             await self._release_media_send()
 
     async def _send_bilibili_video(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        """下载公开 MP4，并以适配器视频消息发送。"""
+        """下载 B 站授权的完整 MP4，并以适配器视频消息发送。"""
         _source, media_cache = await self._acquire_media_send(force_local=True)
         cache_path = None
         try:
@@ -706,13 +813,15 @@ class MusicPlugin(MaiBotPlugin):
                 raise AudioCacheError("本地媒体缓存尚未初始化")
             video_url = await self._get_api().get_bilibili_video_url(song.song_id)
             if video_url is None:
-                raise MusicAPIResponseError("B 站未提供完整的公开 MP4 视频")
+                raise MusicAPIResponseError("B 站未提供完整的 MP4 视频")
             cache_path = await media_cache.get_or_download_bilibili_video(song.song_id, video_url)
             if await self.ctx.send.custom("videourl", {"url": media_cache.napcat_path(cache_path)}, stream_id):
                 return True
             failure = "适配器未确认视频发送，请检查共享缓存目录和适配器日志"
             self.ctx.logger.warning("B 站视频发送失败: %s: %s", song.song_id, failure)
         except (AudioCacheError, MusicAPIResponseError) as exc:
+            if silent and isinstance(exc, BilibiliAccessError):
+                raise
             failure = str(exc)
             self.ctx.logger.warning("B 站视频发送失败: %s: %s", song.song_id, exc)
         except Exception:
@@ -764,6 +873,12 @@ class MusicPlugin(MaiBotPlugin):
 
         try:
             return await self._send_voice_audio(song, stream_id, silent=silent)
+        except BilibiliAccessError as exc:
+            if silent:
+                raise
+            self.ctx.logger.warning("B 站音频访问失败: %s: %s", song.song_id, exc)
+            await self.ctx.send.text(str(exc), stream_id)
+            return False
         except AudioCacheError as exc:
             self.ctx.logger.warning("缓存音乐音频失败: %s %s: %s", song.platform, song.song_id, exc)
             if not silent and song.platform in M4A_PLATFORMS:
@@ -830,19 +945,163 @@ class MusicPlugin(MaiBotPlugin):
         resolved = parse_music_url(target) if target else None
         return resolved if resolved and resolved[0] == source else None
 
-    async def _search_ranked(self, api: MusicSearchClient, query: str, platform: str) -> List[SongInfo]:
-        """搜索关键词，将偏好歌手的结果提前，同组保持平台原顺序。"""
+    async def _search_platform(
+        self, query: str, platform: str, limit: int,
+    ) -> Tuple[List[SongInfo], str]:
+        """搜索关键词，将偏好歌手的结果提前，同等匹配保持平台原顺序。"""
         music = self.config.music
-        results = await api.search(query, platform, limit=music.search_limit)
-        preferred = {name.strip().casefold() for name in music.preferred_artists} - {""}
-        if not preferred or len(results) < 2:
-            return results
+        try:
+            results = await self._get_api().search(query, platform, limit=limit)
+        except MusicPlatformUnavailable as exc:
+            self.ctx.logger.warning("音乐平台不可用(%s): %s", platform, exc)
+            return [], str(exc)
+        except MusicAPIResponseError as exc:
+            self.ctx.logger.error("音乐搜索失败(%s): %s", platform, exc)
+            if self._error_log is not None:
+                self._error_log.error("音乐搜索失败(%s): %s", platform, exc.diagnostic_message())
+            return [], "搜索歌曲时出错，请稍后再试"
+        except Exception as exc:
+            self.ctx.logger.exception("音乐搜索异常(%s): %s", platform, query)
+            if self._error_log is not None:
+                self._error_log.exception("音乐搜索异常: platform=%s query=%r error=%r", platform, query, exc)
+            return [], "搜索歌曲时出错，请稍后再试"
 
-        def is_preferred(song: SongInfo) -> bool:
-            credits = song.artists.strip().casefold()
-            return credits in preferred or any(name.strip() in preferred for name in re.split("[,，、]", credits))
+        if len(results) < 2:
+            return results, ""
+        preferred_names = {normalized_song_text(name) for name in music.preferred_artists} - {""}
+        if not preferred_names:
+            return results, ""
+        aliases = _artist_alias_index(music.artist_aliases)
+        preferred = {aliases.get(name, name) for name in preferred_names}
 
-        return sorted(results, key=is_preferred, reverse=True)
+        def preference_rank(song: SongInfo) -> ArtistMatch:
+            credits = song.artist_keys(aliases)
+            if not preferred.isdisjoint(credits) or (
+                not song.artist_names and normalized_song_text(song.artists) in preferred_names
+            ):
+                return ArtistMatch.EXACT
+            if not music.fuzzy_artist_matching:
+                return ArtistMatch.NONE
+            return max((match_artist(name, other) for name in preferred for other in credits), default=ArtistMatch.NONE)
+
+        return sorted(results, key=preference_rank, reverse=True), ""
+
+    async def _first_results(
+        self, query: str, platforms: List[str], *, limit: int,
+    ) -> Tuple[List[SongInfo], str]:
+        if not platforms:
+            return [], "未配置点歌平台优先级。请指定平台点歌，或先填写 Cookie 并将平台加入优先级。"
+
+        errors = []
+        for platform in platforms:
+            results, error = await self._search_platform(query, platform, limit)
+            if results:
+                return results, ""
+            if error:
+                if len(platforms) == 1:
+                    return [], error
+                errors.append(f"{PLATFORM_NAMES[platform]}：{error}")
+        if errors:
+            return [], f"搜索「{query}」未取得结果。" + "；".join(errors)
+        names = "、".join(PLATFORM_NAMES[platform] for platform in platforms)
+        return [], f"在{names}上未找到「{query}」相关歌曲"
+
+    async def _song_sources(
+        self, song: SongInfo, search: _SongSearch, platforms: List[str],
+    ) -> AsyncIterator[SongInfo]:
+        """先给出选中的音源；仅在调用方需要时查找同平台、跨平台的同一作品。"""
+        yield song
+        music = self.config.music
+        aliases = _artist_alias_index(music.artist_aliases)
+        work = song.work_key(aliases)
+        if work is None:
+            return
+        work_title, expected = work
+        seen = {(song.platform, song.song_id)}
+
+        def exact_sources(
+            platform: str,
+            candidates: List[SongInfo],
+            fuzzy_sources: List[Tuple[ArtistMatch, FrozenSet[str], SongInfo]],
+        ) -> Iterator[SongInfo]:
+            for candidate in candidates:
+                source = (candidate.platform, candidate.song_id)
+                if candidate.platform != platform or source in seen:
+                    continue
+                candidate_work = candidate.work_key(aliases)
+                if candidate_work is None or candidate_work[0] != work_title:
+                    continue
+                credits = candidate_work[1]
+                if credits == expected:
+                    seen.add(source)
+                    yield candidate
+                elif music.fuzzy_artist_matching and (match := match_credits(expected, credits)):
+                    fuzzy_sources.append((match, credits, candidate))
+
+        title = song.name.strip()
+        exact_query = f"{title} {song.artists.strip()}"
+        has_alias = not expected.isdisjoint(aliases)
+        limit = max(_DEFAULT_SEARCH_LIMIT, music.search_limit)
+        already_searched = search.limit >= limit or len(search.results) < search.limit
+        original_query = normalized_song_text(search.query)
+        for platform in dict.fromkeys([song.platform, *platforms]):
+            fuzzy_sources: List[Tuple[ArtistMatch, FrozenSet[str], SongInfo]] = []
+            if platform == song.platform:
+                for candidate in exact_sources(platform, search.results, fuzzy_sources):
+                    yield candidate
+            queries = [exact_query]
+            if has_alias or (music.fuzzy_artist_matching and platform != song.platform):
+                queries.append(title)
+            for query in queries:
+                if platform == song.platform and already_searched and normalized_song_text(query) == original_query:
+                    continue
+                results, error = await self._search_platform(query, platform, limit)
+                if error:
+                    break
+                for candidate in exact_sources(platform, results, fuzzy_sources):
+                    yield candidate
+            available = [row for row in fuzzy_sources if (platform, row[2].song_id) not in seen]
+            if not available:
+                continue
+            best = max(match for match, _, _ in available)
+            best_sources = [(credits, candidate) for match, credits, candidate in available if match == best]
+            if len({credits for credits, _ in best_sources}) != 1:
+                self.ctx.logger.info("音乐换源有多个相近的歌手署名: platform=%s song_id=%s", platform, song.song_id)
+                continue
+            for _, candidate in best_sources:
+                source = (platform, candidate.song_id)
+                if source not in seen:
+                    seen.add(source)
+                    yield candidate
+
+    def _delivery_message(self, song: SongInfo, sent: bool) -> str:
+        mode = self._send_mode(song)
+        labels = {
+            "voice": "音频（语音）", "video": "视频", "card": "可播卡", "link_card": "图文跳转卡", "original_page": "原站链接",
+        }
+        output = PLATFORM_NAMES[song.platform] + labels[mode]
+        display = song.display().strip() or song.song_id
+        return f"已发送{output}：{display}" if sent else f"已找到「{display}」，但未能发送{output}，请查看插件日志。"
+
+    async def _play_selected(self, song: SongInfo, search: _SongSearch, stream_id: str) -> Tuple[bool, str]:
+        platforms = self._search_platforms(search.explicit_platform)
+        if song.platform not in platforms:
+            return False, "选歌结果所属平台已移出优先级，请重新点歌。"
+        access_error = ""
+        async for candidate in self._song_sources(song, search, platforms):
+            try:
+                sent = await self._send_song(candidate, stream_id, silent=True)
+            except BilibiliAccessError as exc:
+                if candidate is song:
+                    access_error = str(exc)
+                self.ctx.logger.warning("B 站访问失败: %s: %s", candidate.song_id, exc)
+                continue
+            except Exception:
+                self.ctx.logger.exception("音源发送异常: platform=%s song_id=%s", candidate.platform, candidate.song_id)
+                continue
+            if sent:
+                return True, self._delivery_message(candidate, True)
+        return False, access_error or self._delivery_message(song, False)
 
     def _should_select_with_llm(self, results: List[SongInfo]) -> bool:
         music = self.config.music
@@ -892,65 +1151,43 @@ class MusicPlugin(MaiBotPlugin):
         query: str,
         platform: str = "",
         stream_id: str = "",
-    ) -> tuple[bool, str]:
-        """处理点歌命令中的搜索、列表和发送。
+        *,
+        for_tool: bool = False,
+    ) -> Tuple[bool, str]:
+        """命令和工具共用点歌流程；只有命令会在聊天中列出候选或报告失败。"""
+        async def reject(reason: str) -> Tuple[bool, str]:
+            if not for_tool:
+                await self.ctx.send.text(reason, stream_id)
+            return False, reason
 
-        Args:
-            query: 搜索关键词。
-            platform: 平台标识（可为空，使用默认值）。
-            stream_id: 目标消息流 ID。
-
-        Returns:
-            (成功与否, 描述文本) 元组。
-        """
-        for url in extract_urls(query):
+        explicit_platform = normalize_platform(platform)
+        if platform.strip() and explicit_platform is None:
+            return await reject(f"不支持的音乐平台：{platform}")
+        urls = extract_urls(query)
+        for url in urls:
             parsed = parse_music_url(url)
             if parsed is None:
                 continue
-            if platform and self._resolve_platform(platform) != parsed[0].removesuffix("_short"):
-                message = "分享链接与指定的音乐平台不一致"
-                await self.ctx.send.text(message, stream_id)
-                return False, message
+            if explicit_platform and explicit_platform != parsed[0].removesuffix("_short"):
+                return await reject("分享链接与指定的音乐平台不一致")
             resolved = await self._resolve_music_link(url)
             if resolved is None:
-                message = "无法解析该单曲分享链接"
-                await self.ctx.send.text(message, stream_id)
-                return False, message
+                return await reject("无法解析该单曲分享链接")
             song = SongInfo(resolved[1], "", "", "", resolved[0])
-            sent = await self._send_song(song, stream_id)
-            return sent, "已发送歌曲" if sent else "歌曲发送失败"
+            try:
+                sent = await self._send_song(song, stream_id, silent=for_tool)
+            except BilibiliAccessError as exc:
+                self.ctx.logger.warning("B 站访问失败: %s: %s", song.song_id, exc)
+                return await reject(str(exc))
+            return sent, self._delivery_message(song, sent)
+        if urls:
+            return await reject("未识别到支持的单曲或 B 站视频链接，请提供单曲链接或歌曲名。")
 
-        resolved_platform = self._resolve_platform(platform)
-        api = self._get_api()
-
-        try:
-            results = await self._search_ranked(api, query, resolved_platform)
-        except MusicPlatformUnavailable as exc:
-            await self.ctx.send.text(str(exc), stream_id)
-            return False, str(exc)
-        except MusicAPIResponseError as exc:
-            self.ctx.logger.error("音乐搜索失败: %s", exc)
-            if self._error_log is not None:
-                self._error_log.error("音乐搜索失败: %s", exc.diagnostic_message())
-            await self.ctx.send.text("搜索歌曲时出错，请稍后再试", stream_id)
-            return False, "搜索歌曲时出错，请稍后再试"
-        except Exception as exc:
-            self.ctx.logger.exception("音乐搜索异常: %s", query)
-            if self._error_log is not None:
-                self._error_log.exception(
-                    "音乐搜索异常: platform=%s query=%r error=%r",
-                    resolved_platform,
-                    query,
-                    exc,
-                )
-            await self.ctx.send.text("搜索歌曲时出错，请稍后再试", stream_id)
-            return False, "搜索歌曲时出错，请稍后再试"
-
+        limit = self.config.music.search_limit
+        results, reason = await self._first_results(query, self._search_platforms(explicit_platform), limit=limit)
         if not results:
-            platform_name = PLATFORM_NAMES[resolved_platform]
-            msg = f"在{platform_name}上未找到「{query}」相关歌曲"
-            await self.ctx.send.text(msg, stream_id)
-            return False, msg
+            return await reject(reason)
+        search = _SongSearch(query, explicit_platform, results, limit)
 
         # 只有一首或启用自动选首时，跳过选歌阶段
         if len(results) == 1 or self.config.music.auto_select_first:
@@ -958,18 +1195,21 @@ class MusicPlugin(MaiBotPlugin):
         elif self._should_select_with_llm(results):
             song, reason = await self._select_song_with_llm(query, results)
             if song is None:
-                await self.ctx.send.text(reason, stream_id)
-                return False, reason
+                return await reject(reason)
+        elif for_tool:
+            song = results[0]
         else:
             # 多首结果时列出选择
             async with self._pending_lock:
-                self._pending_choices[stream_id] = (results, resolved_platform, time.monotonic())
+                self._pending_choices[stream_id] = (search, time.monotonic())
             text = self._format_results(results)
             await self.ctx.send.text(text, stream_id)
             return True, f"找到{len(results)}首歌曲，已列出供用户选择"
 
-        sent = await self._send_song(song, stream_id)
-        return sent, f"已发送: {song.display()}" if sent else f"发送失败: {song.display()}"
+        sent, message = await self._play_selected(song, search, stream_id)
+        if not sent:
+            return await reject(message)
+        return True, message
 
     # ===== Tool 组件 =====
 
@@ -977,7 +1217,7 @@ class MusicPlugin(MaiBotPlugin):
         "search_and_play_music",
         description=(
             "搜索歌曲并按平台能力发送语音、视频、卡片或原站链接。用户指定音乐平台时传 platform；"
-            "未指定时使用默认平台。不要把原站链接说成已播放，不要在工具返回失败后重复调用。"
+            "未指定时只按已配置的平台优先级搜索。不要把原站链接说成已播放，不要在工具返回失败后重复调用。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -1001,11 +1241,7 @@ class MusicPlugin(MaiBotPlugin):
         platform: str = "",
         **kwargs: Any,
     ) -> dict[str, str]:
-        """搜索歌曲并直接播放。
-
-        Tool 调用时按配置由 LLM 选歌或按搜索优先顺序尝试发送，不走用户选歌流程。
-        未指定平台时，默认平台失败后尝试旧有音乐源。指定平台时不跨平台重试。
-        """
+        """按点歌命令相同的范围选歌和换源，但不等待用户输入序号。"""
         self._remember_qq_direct_target(stream_id, kwargs.get("message"))
         del kwargs
         _TOOL_NAME = "search_and_play_music"
@@ -1013,95 +1249,8 @@ class MusicPlugin(MaiBotPlugin):
         if not query.strip():
             return {"name": _TOOL_NAME, "content": "请提供歌曲名或关键词"}
 
-        explicit_platform = normalize_platform(platform)
-        if platform.strip() and explicit_platform is None:
-            return {"name": _TOOL_NAME, "content": f"不支持的音乐平台：{platform}"}
-        ordered_platforms = (
-            [explicit_platform] if explicit_platform else list(dict.fromkeys((self._resolve_platform(), "163", "qq")))
-        )
-        api = self._get_api()
-
-        # 显式平台不换源；自动点歌保留原有的网易云和 QQ 音乐备选。
-        for try_platform in ordered_platforms:
-            try:
-                results = await self._search_ranked(api, query, try_platform)
-            except MusicPlatformUnavailable as exc:
-                if explicit_platform:
-                    return {"name": _TOOL_NAME, "content": str(exc)}
-                continue
-            except MusicAPIResponseError as exc:
-                self.ctx.logger.error("音乐搜索失败(%s): %s", try_platform, exc)
-                if self._error_log is not None:
-                    self._error_log.error(
-                        "音乐搜索失败(%s): %s",
-                        try_platform,
-                        exc.diagnostic_message(),
-                    )
-                continue
-            except Exception as exc:
-                self.ctx.logger.exception("音乐搜索异常(%s): %s", try_platform, query)
-                if self._error_log is not None:
-                    self._error_log.exception(
-                        "音乐搜索异常: platform=%s query=%r error=%r",
-                        try_platform,
-                        query,
-                        exc,
-                    )
-                continue
-
-            if not results:
-                continue
-
-            use_llm_selection = self._should_select_with_llm(results)
-            if use_llm_selection:
-                selected, reason = await self._select_song_with_llm(query, results)
-                if selected is None:
-                    return {"name": _TOOL_NAME, "content": f"{reason}。请不要重复调用本工具。"}
-                results = [selected]
-
-            # 按选歌结果或候选顺序发送，成功后停止
-            for song in results:
-                mode = self._send_mode(song)
-                sent = await self._send_song(song, stream_id, silent=True)
-                if mode == "video":
-                    if sent:
-                        result = f"已发送B站视频：{song.display()}"
-                    else:
-                        result = (
-                            f"已找到「{song.display()}」，但未能发送B站视频。"
-                            "请检查插件日志，不要重复调用本工具。"
-                        )
-                    return {"name": _TOOL_NAME, "content": result}
-                if mode == "link_card":
-                    if sent:
-                        result = f"已发送{PLATFORM_NAMES[song.platform]}图文跳转卡：{song.display()}"
-                    else:
-                        result = (
-                            f"已找到「{song.display()}」，但图文跳转卡发送失败。"
-                            "请检查卡片签名配置、OneBot HTTP 配置和插件日志，不要重复调用本工具。"
-                        )
-                    return {"name": _TOOL_NAME, "content": result}
-                if sent:
-                    if mode == "original_page":
-                        result = f"已发送{PLATFORM_NAMES[song.platform]}原站链接：{song.display()}"
-                        return {"name": _TOOL_NAME, "content": result}
-                    if song.platform == "bilibili" and mode == "voice":
-                        return {"name": _TOOL_NAME, "content": f"已发送B站音频（语音）：{song.display()}"}
-                    return {"name": _TOOL_NAME, "content": f"已播放: {song.display()}"}
-                if use_llm_selection:
-                    return {
-                        "name": _TOOL_NAME,
-                        "content": f"LLM 选中了「{song.display()}」，但发送失败。请不要重复调用本工具。",
-                    }
-
-        tried_names = "、".join(PLATFORM_NAMES[source] for source in ordered_platforms)
-        return {
-            "name": _TOOL_NAME,
-            "content": (
-                f"已尝试在{tried_names}搜索「{query}」，未能发送可用结果。"
-                "请不要重复调用本工具，直接告知用户当前无法播放即可。"
-            ),
-        }
+        sent, message = await self._do_search_and_send(query, platform, stream_id, for_tool=True)
+        return {"name": _TOOL_NAME, "content": message if sent else f"{message} 请不要重复调用本工具。"}
 
     # ===== Command 组件 =====
 
@@ -1183,7 +1332,8 @@ class MusicPlugin(MaiBotPlugin):
                 await self.ctx.send.text(f"没有待选的歌曲，请先使用 {configured_pfx}点歌 搜索", stream_id)
                 return False, "无待选歌曲", True
 
-            results, _platform, _ts = pending
+            search, _ts = pending
+            results = search.results
 
             try:
                 index = int(index_str)
@@ -1200,11 +1350,13 @@ class MusicPlugin(MaiBotPlugin):
                 return False, "序号超出范围", True
 
         song = results[index - 1]
-        sent = await self._send_song(song, stream_id)
+        sent, message = await self._play_selected(song, search, stream_id)
         if not sent:
             async with self._pending_lock:
-                self._pending_choices.setdefault(stream_id, pending)
-        return sent, f"已选择: {song.display()}" if sent else f"发送失败: {song.display()}", True
+                if song.platform in self._search_platforms(search.explicit_platform):
+                    self._pending_choices.setdefault(stream_id, pending)
+            await self.ctx.send.text(message, stream_id)
+        return sent, message, True
 
     # ===== EventHandler 组件 =====
 
@@ -1373,51 +1525,22 @@ class MusicPlugin(MaiBotPlugin):
                     )
                     return {"action": "abort" if sent else "continue"}
 
-                # 精确解析失败，检查文本中是否有音乐 URL 可供步骤2处理
-                urls_in_text = extract_urls(text)
-                has_music_link = any(
-                    parse_music_url(u) is not None for u in urls_in_text
-                )
-                if has_music_link and self.config.music.auto_parse_url:
-                    # 有音乐链接且 URL 解析已开启，跳到步骤2处理
-                    pass
-                else:
-                    # 无音乐链接或 URL 解析已关闭，用歌名+歌手搜索
-                    platform = card_info.platform or self._resolve_platform("")
-                    api = self._get_api()
-                    try:
-                        results = await api.search(card_info.query, platform, limit=1)
-                    except MusicAPIResponseError as exc:
-                        self.ctx.logger.error("音乐卡片搜索失败: %s", exc)
-                        if self._error_log is not None:
-                            self._error_log.error(
-                                "音乐卡片搜索失败(%s): %s",
-                                platform,
-                                exc.diagnostic_message(),
-                            )
-                        results = []
-                    except Exception as exc:
-                        self.ctx.logger.exception("音乐卡片搜索异常: %s", card_info.query)
-                        if self._error_log is not None:
-                            self._error_log.exception(
-                                "音乐卡片搜索异常: platform=%s query=%r error=%r",
-                                platform,
-                                card_info.query,
-                                exc,
-                            )
-                        results = []
-
-                    if results:
-                        sent = await self._send_song(results[0], session_id)
-                        self.ctx.logger.info(
-                            "已解析音乐卡片(搜索): %s → %s",
-                            card_info.query,
-                            results[0].display(),
-                        )
-                        return {"action": "abort" if sent else "continue"}
-                    else:
-                        self.ctx.logger.info("音乐卡片搜索无结果: %s", card_info.query)
+                # 有链接则交给步骤 2 精确解析；纯文字分享卡只在已加入的对应平台搜索。
+                if not extract_urls(text):
+                    platforms = [
+                        source for source in self.config.music.platform_priority
+                        if not card_info.platform or source == card_info.platform
+                    ]
+                    if not platforms:
                         return {"action": "continue"}
+                    results, reason = await self._first_results(card_info.query, platforms, limit=1)
+                    if not results:
+                        self.ctx.logger.info("音乐卡片搜索未取得结果: %s", reason)
+                        return {"action": "continue"}
+                    search = _SongSearch(card_info.query, card_info.platform or None, results, 1)
+                    sent, receipt = await self._play_selected(results[0], search, session_id)
+                    self.ctx.logger.info("音乐卡片搜索: %s → %s", card_info.query, receipt)
+                    return {"action": "abort" if sent else "continue"}
 
         # ── 2. URL 解析 ──
         if not self.config.music.auto_parse_url:

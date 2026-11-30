@@ -31,6 +31,11 @@
       "type": "python_package",
       "name": "cryptography",
       "version_spec": ">=42.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "opencc",
+      "version_spec": ">=1.1.9,<2"
     }
   ],
   "capabilities": [

@@ -1,4 +1,4 @@
-"""汽水音乐、B 站和酷狗的公开搜索、播放地址与分享短链。"""
+"""汽水音乐、B 站和酷狗的搜索、播放地址与分享短链。"""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ import re
 
 import httpx
 
-from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
+from .music_models import BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
 from .url_parser import is_platform_page, is_public_media_url, parse_music_url, public_song_page
 
 PUBLIC_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
 _BILI_REFERER = "https://www.bilibili.com/"
+_BILI_API = "https://api.bilibili.com"
 _KUGOU_REFERER = "https://www.kugou.com/"
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _MAX_SHORT_PAGE_BYTES = 512 * 1024
@@ -32,6 +33,14 @@ def _as_dict(value: Any) -> Dict[str, Any]:
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def normalize_bilibili_sessdata(value: str) -> str:
+    """仅接受单个 Cookie 值，保留浏览器提供的百分号编码。"""
+    value = value.strip().removeprefix("SESSDATA=").strip()
+    if any(not 33 <= ord(char) <= 126 or char in ';"\\' for char in value):
+        raise ValueError("请只填写 B 站 Cookie 中的 SESSDATA 值，不要粘贴整段 Cookie。")
+    return value
 
 
 class _BilibiliSearchPage(HTMLParser):
@@ -64,20 +73,40 @@ class _BilibiliSearchPage(HTMLParser):
 
 
 class PublicMusicSources:
-    """独立的无平台登录凭据客户端；仅按需向自建汽水搜索服务发鉴权头。"""
+    """公开请求与 B 站的登录取源请求使用独立客户端。"""
 
-    def __init__(self, timeout: float, qishui_search_url: str = "", qishui_search_key: str = "") -> None:
+    def __init__(
+        self,
+        timeout: float,
+        qishui_search_url: str = "",
+        qishui_search_key: str = "",
+        *,
+        bilibili_sessdata: str = "",
+    ) -> None:
+        sessdata = normalize_bilibili_sessdata(bilibili_sessdata)
         self._client = httpx.AsyncClient(
             headers={"User-Agent": PUBLIC_USER_AGENT},
             timeout=timeout,
             follow_redirects=False,
             trust_env=False,
         )
+        self._bilibili_client: httpx.AsyncClient | None = None
+        if sessdata:
+            self._bilibili_client = httpx.AsyncClient(
+                headers={"User-Agent": PUBLIC_USER_AGENT, "Cookie": f"SESSDATA={sessdata}"},
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+            )
         self._qishui_search_url = qishui_search_url.strip().rstrip("/")
         self._qishui_search_key = qishui_search_key.strip()
 
     async def close(self) -> None:
-        await self._client.aclose()
+        try:
+            await self._client.aclose()
+        finally:
+            if self._bilibili_client is not None:
+                await self._bilibili_client.aclose()
 
     async def _get(
         self,
@@ -86,9 +115,11 @@ class PublicMusicSources:
         *,
         params: Dict[str, int | str] | None = None,
         headers: Dict[str, str] | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> httpx.Response:
         try:
-            response = await self._client.get(url, params=params, headers=headers)
+            request_client = self._client if client is None else client
+            response = await request_client.get(url, params=params, headers=headers)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise MusicAPIResponseError(f"{operation}请求失败: HTTP {exc.response.status_code}") from exc
@@ -214,22 +245,38 @@ class PublicMusicSources:
         audio_url = _text(option.get("url"))
         return audio_url if is_public_media_url(audio_url, "qishui") else None
 
+    async def _bilibili_data(
+        self, path: str, operation: str, params: Dict[str, int | str],
+    ) -> Dict[str, Any]:
+        response = await self._get(
+            f"{_BILI_API}{path}", operation, params=params,
+            headers={"Referer": _BILI_REFERER}, client=self._bilibili_client,
+        )
+        payload = self._json(response, operation)
+        code = payload.get("code")
+        if code == -101:
+            raise BilibiliAccessError("B 站要求登录，请在 B 站配置中填写或更新 SESSDATA。")
+        if code == -403:
+            raise BilibiliAccessError("B 站拒绝访问，请检查 SESSDATA 和当前账号的视频观看权限。")
+        if not isinstance(code, int):
+            raise MusicAPIResponseError(f"{operation}返回的状态码格式不正确")
+        if code != 0:
+            raise MusicAPIResponseError(f"{operation}请求失败: code={code}")
+        return _as_dict(payload.get("data"))
+
     async def _bilibili_play_data(self, song_id: str, media_type: Literal["audio", "video"]) -> Dict[str, Any] | None:
         video_id, _, page_number = song_id.partition(":")
         video_key = {"bvid": video_id} if video_id.startswith("BV") else {"aid": video_id[2:]}
-        headers = {"Referer": _BILI_REFERER}
-        operation = "B站投稿信息"
-        detail = self._json(await self._get(
-            "https://api.bilibili.com/x/web-interface/view", operation, params=video_key, headers=headers,
-        ), operation)
-        if detail.get("code") != 0:
-            raise MusicAPIResponseError(f"{operation}请求失败: code={detail.get('code')!r}")
-        video = _as_dict(detail.get("data"))
-        if video.get("is_upower_exclusive") or video.get("is_chargeable_season"):
-            return None
+        video = await self._bilibili_data("/x/web-interface/view", "B站投稿信息", video_key)
+        exclusive = video.get("is_upower_exclusive")
         rights = _as_dict(video.get("rights"))
-        if media_type == "video" and (rights.get("pay") or rights.get("ugc_pay")):
-            return None
+        if exclusive:
+            if self._bilibili_client is None:
+                raise BilibiliAccessError("该 B 站投稿为充电专属，请填写具备观看权限的账号 SESSDATA。")
+            if video.get("is_upower_play") is not True:
+                raise BilibiliAccessError("B 站未确认该充电专属投稿的观看权限，请检查账号权益或更新 SESSDATA。")
+        elif video.get("is_chargeable_season") or rights.get("pay") or rights.get("ugc_pay"):
+            raise BilibiliAccessError("暂不支持验证这类 B 站付费投稿的观看权限，请打开原站观看。")
         if page_number:
             pages = video.get("pages")
             if not isinstance(pages, list):
@@ -241,18 +288,18 @@ class PublicMusicSources:
         if not isinstance(cid, int) or cid <= 0:
             return None
 
-        operation = "B站公开 MP4 视频" if media_type == "video" else "B站音轨"
+        operation = "B站 MP4 视频" if media_type == "video" else "B站音轨"
         params = {**video_key, "cid": cid, "qn": 16}
         if media_type == "video":
             params.update(fnval=1, platform="html5")
         else:
             params["fnval"] = 16
-        play = self._json(await self._get(
-            "https://api.bilibili.com/x/player/wbi/playurl", operation, params=params, headers=headers,
-        ), operation)
-        if play.get("code") != 0:
-            raise MusicAPIResponseError(f"{operation}请求失败: code={play.get('code')!r}")
-        return _as_dict(play.get("data"))
+        play_data = await self._bilibili_data("/x/player/wbi/playurl", operation, params)
+        if play_data.get("is_preview") or play_data.get("is_upower_preview"):
+            if exclusive:
+                raise BilibiliAccessError("B 站只返回了试看流，未发送充电专属内容。")
+            return None
+        return play_data
 
     async def _bilibili_audio_url(self, song_id: str) -> str | None:
         play_data = await self._bilibili_play_data(song_id, "audio")
@@ -277,11 +324,11 @@ class PublicMusicSources:
         return candidates[0] if candidates else None
 
     async def bilibili_video_url(self, song_id: str) -> str | None:
-        """返回所选分 P 的完整公开 MP4 地址，不拼接分段或试听内容。"""
+        """返回所选分 P 的完整 MP4 地址，不拼接分段或试看内容。"""
         if public_song_page("bilibili", song_id) is None:
             raise ValueError("B站视频或分 P 标识无效")
         play_data = await self._bilibili_play_data(song_id, "video")
-        if play_data is None or play_data.get("is_preview") or play_data.get("format") != "mp4":
+        if play_data is None or play_data.get("format") != "mp4":
             return None
         segments = play_data.get("durl")
         if not isinstance(segments, list) or len(segments) != 1:

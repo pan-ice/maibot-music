@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import FrozenSet, Mapping, Tuple
+from unicodedata import normalize
+
+import re
+
+
+def normalized_song_text(value: str) -> str:
+    return " ".join(normalize("NFKC", value).casefold().split())
 
 
 class MusicAPIResponseError(RuntimeError):
@@ -23,6 +31,10 @@ class MusicPlatformUnavailable(MusicAPIResponseError):
     """当前未配置所请求的平台能力。"""
 
 
+class BilibiliAccessError(MusicPlatformUnavailable):
+    """当前 B 站登录态未获得完整投稿的播放授权。"""
+
+
 @dataclass
 class SongInfo:
     """歌曲信息。"""
@@ -34,6 +46,19 @@ class SongInfo:
     platform: str  # 平台标识
     media_id: str = ""  # QQ音乐的 strMediaMid（用于构造播放URL的filename）
     album_mid: str = ""  # QQ音乐的专辑 mid（用于构造封面URL的filename）
+    artist_names: Tuple[str, ...] = ()
+
+    def artist_keys(self, aliases: Mapping[str, str]) -> FrozenSet[str]:
+        """优先使用平台的逐人署名，避免把艺名里的逗号当作分隔符。"""
+        names = self.artist_names or re.split("[,、]", normalize("NFKC", self.artists))
+        keys = {normalized_song_text(name) for name in names} - {""}
+        return frozenset(aliases.get(name, name) for name in keys)
+
+    def work_key(self, aliases: Mapping[str, str] | None = None) -> Tuple[str, FrozenSet[str]] | None:
+        """按完整歌名和全部署名识别作品，保留歌名中的版本标记。"""
+        title = normalized_song_text(self.name)
+        credits = self.artist_keys(aliases or {})
+        return (title, credits) if title and credits else None
 
     def display(self) -> str:
         """返回可读的歌曲描述。"""

@@ -277,6 +277,7 @@ class MusicSearchClient:
         napcat_token: NapCat HTTP API 访问令牌。
         qishui_search_url: 可选的汽水音乐自建搜索服务地址。
         qishui_search_key: 汽水音乐自建搜索服务访问密钥。
+        bilibili_sessdata: B 站取源时使用的 SESSDATA。
     """
 
     def __init__(
@@ -287,6 +288,8 @@ class MusicSearchClient:
         napcat_token: str = "",
         qishui_search_url: str = "",
         qishui_search_key: str = "",
+        *,
+        bilibili_sessdata: str = "",
     ) -> None:
         self._netease_cookie = netease_cookie or {}
         self._qq_cookie = {key: value.strip() for key, value in (qq_cookie or {}).items()}
@@ -334,7 +337,9 @@ class MusicSearchClient:
             # 同上：QQ 音乐同样是国内站点，走代理会被判成海外 IP
             trust_env=False,
         )
-        self._public_sources = PublicMusicSources(_REQUEST_TIMEOUT, qishui_search_url, qishui_search_key)
+        self._public_sources = PublicMusicSources(
+            _REQUEST_TIMEOUT, qishui_search_url, qishui_search_key, bilibili_sessdata=bilibili_sessdata,
+        )
         # NapCat HTTP API 客户端（用于获取消息原始 JSON 解析音乐卡片）
         napcat_headers: dict[str, str] = {"Content-Type": "application/json"}
         if self._napcat_token:
@@ -477,7 +482,7 @@ class MusicSearchClient:
 
             song_id = str(song.get("id", ""))
             name = str(song.get("name", ""))
-            artists = ", ".join(
+            artist_names = tuple(
                 str(artist.get("name", ""))
                 for artist in artists_data
                 if isinstance(artist, dict) and artist.get("name")
@@ -488,9 +493,10 @@ class MusicSearchClient:
                     SongInfo(
                         song_id=song_id,
                         name=name,
-                        artists=artists,
+                        artists=", ".join(artist_names),
                         album=album,
                         platform="163",
+                        artist_names=artist_names,
                     )
                 )
         return results
@@ -516,7 +522,7 @@ class MusicSearchClient:
         if not qqmusic_key:
             missing_credentials.append("qq.qqmusic_key")
         if missing_credentials:
-            raise MusicAPIResponseError(
+            raise MusicPlatformUnavailable(
                 f"QQ音乐搜索需要登录，缺少配置: {', '.join(missing_credentials)}"
             )
 
@@ -634,7 +640,7 @@ class MusicSearchClient:
 
             song_mid = str(song.get("mid", "") or song.get("songmid", ""))
             name = str(song.get("name", "") or song.get("songname", ""))
-            artists = ", ".join(
+            artist_names = tuple(
                 str(singer.get("name", ""))
                 for singer in singers
                 if isinstance(singer, dict) and singer.get("name")
@@ -651,11 +657,12 @@ class MusicSearchClient:
                     SongInfo(
                         song_id=song_mid,
                         name=name,
-                        artists=artists,
+                        artists=", ".join(artist_names),
                         album=album,
                         platform="qq",
                         media_id=media_mid,
                         album_mid=album_mid,
+                        artist_names=artist_names,
                     )
                 )
         return results
@@ -742,7 +749,7 @@ class MusicSearchClient:
 
         mid = str(track.get("mid", "") or song_mid)
         name = str(track.get("name", ""))
-        artists = ", ".join(
+        artist_names = tuple(
             str(singer.get("name", ""))
             for singer in singers
             if isinstance(singer, dict) and singer.get("name")
@@ -757,11 +764,12 @@ class MusicSearchClient:
         return SongInfo(
             song_id=mid,
             name=name,
-            artists=artists,
+            artists=", ".join(artist_names),
             album=album,
             platform="qq",
             media_id=media_mid,
             album_mid=album_mid,
+            artist_names=artist_names,
         )
 
     # ===== 获取音频 URL =====
