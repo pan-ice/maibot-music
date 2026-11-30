@@ -72,8 +72,9 @@ AI 通过 `search_and_play_music` 工具点歌时，默认按候选顺序尝试�
 | `netease.csrf_token` | `""` | 网易云 `__csrf`（与 MUSIC_U 配对） |
 | `qq.uin` | `""` | QQ音乐 `uin`（登录账号，搜索必需） |
 | `qq.qqmusic_key` | `""` | QQ音乐 `qqmusic_key`（登录凭证，搜索必需；账号权益影响可播放范围） |
-| `qq.card_sign_url` | `""` | QQ 音乐可播卡的可信签名接口完整地址，仅 QQ 音乐的 `card` 模式需要 |
-| `qq.card_sign_token` | `""` | 签名接口 Bearer Token，未启用鉴权可留空 |
+| `card_sign.url` | `""` | 卡片共用的可信签名接口完整地址 |
+| `card_sign.token` | `""` | 签名接口 Bearer Token，未启用鉴权可留空 |
+| `card_sign.sign_link_cards` | `false` | 签名各平台的图文跳转卡；接口支持 `type=ark` 时开启 |
 | `napcat.http_url` | `"http://127.0.0.1:9999"` | NapCat 或 SnowLuma 的 OneBot HTTP API 地址，用于读取原始消息、直发卡片 |
 | `napcat.http_token` | `""` | OneBot HTTP 访问令牌（未启用鉴权可留空） |
 | `qishui.search_api_url` | `""` | 自建 SodaServer 基础地址，如 `http://127.0.0.1:16690`；留空时只支持汽水单曲链接 |
@@ -119,21 +120,26 @@ AI 通过 `search_and_play_music` 工具点歌时，默认按候选顺序尝试�
 | 模式 | 说明 |
 |------|------|
 | `voice` | 插件获取音频 URL。默认由 MaiBot 下载 MP3 到共享缓存，NapCat 读取本地文件并上传为语音消息 |
-| `card` | 网易云仍发送 `music` 段（`type=163` 和歌曲 ID），由协议端处理。QQ 音乐由插件解析歌曲和可播放直链，请求签名接口生成 Ark，再通过 OneBot HTTP 直发 `json` 段。NapCat 或 SnowLuma 不参与 QQ 音乐卡的签名。 |
+| `card` | QQ 音乐和网易云共用插件的签名接口，由 OneBot HTTP 直发签好的 Ark。不配置签名接口时，网易云继续发送 `type=163` 的 `music` 段，由协议端处理；QQ 音乐可播卡需要配置签名接口。 |
 
-#### QQ 音乐可播卡
+#### 卡片签名
 
-1. 设置 `music.play_mode = "card"`，并在 `[qq]` 中填写 `card_sign_url`。插件不内置公共签名地址；已有兼容接口可以把其完整地址填到这里，无需修改协议端的 `musicSignUrl`。
-2. 签名接口应接受 `POST` JSON：`type = "custom"`，以及 `url`、`audio`、`title`、`image`、`singer`。返回带 `config.token` 的完整 Ark JSON（允许 JSON 字符串形式）。只使用可信接口，因为它会收到歌曲播放直链；插件不会把 QQ 音乐 Cookie 或 OneBot Token 交给签名接口。
-3. `napcat.http_url` 和 `napcat.http_token` 指向当前 QQ 账号的 OneBot HTTP 服务。插件通过 `/send_group_msg` 或 `/send_private_msg` 原样转发签好的 Ark，不回退到 `music` 段，也不写入 MaiBot 聊天历史。
+在 WebUI 的「卡片签名」或 `[card_sign]` 中填写自有签名服务的完整地址和可选的 Bearer Token。旧版 `[qq]` 下的签名地址和令牌在配置升级时迁移；已有 `[card_sign]` 时以新配置为准。插件不内置公共签名地址，也无需修改协议端的 `musicSignUrl`。
 
-QQ 音乐搜索仍须配置有效的 `qq.uin` 和 `qq.qqmusic_key`。播放直链优先 m4a，其次 mp3，发送前校验可用性。没有可用直链、签名失败或发送失败时会报错；只需要点击跳转时可选 `link_card`。`card` 模式不下载、不创建本地音乐缓存。
+签名接口接受 `POST` JSON，根据 `type` 处理两种请求：
+
+- **可播卡**：`type="custom"`，另带 `url`、`audio`、`title`、`image`、`singer`，兼容原有 QQ 音乐签名请求格式。QQ 音乐搜索仍需配置 `qq.uin` 和 `qq.qqmusic_key`；网易云通过歌曲详情获取封面，使用可用的音频直链。
+- **图文跳转卡**：`type="ark"`，`ark` 是待签名的完整卡片对象。仅在开启 `card_sign.sign_link_cards` 时请求该类型，已有签名服务需支持该请求格式。
+
+签名服务须返回带 `config.token` 的完整 Ark JSON（也接受 JSON 字符串封装）。插件只向签名接口发送卡片内容和签名接口的 Bearer Token，不发送平台 Cookie 或 OneBot Token。可播卡请求包含播放直链，请只配置可信服务。
+
+插件通过当前 QQ 账号的 OneBot HTTP 服务原样发送签好的 Ark，不写入 MaiBot 聊天历史。没有可用音源或签名、发送失败时会报错，不改发未签名卡片。卡片模式不会下载音频或写入音频缓存。
 
 #### 图文跳转卡
 
 设置 `music.play_mode = "link_card"` 后，网易云、QQ 音乐、汽水、B 站和酷狗均发送图文跳转卡，点击打开原站，不能在 QQ 内直接播放；单独设置 B 站语音或视频时，B 站不跟随此模式。QQ 搜索结果带专辑标识时，卡片会带上专辑封面。
 
-插件构造 OneBot `json` 消息段，直接通过 `napcat.http_url` 发送，不使用 `music` 段、音乐卡片签名服务或音频缓存。该地址必须指向当前 QQ 账号所在的 NapCat 或 SnowLuma 的 **OneBot HTTP 服务**，并填写对应 `napcat.http_token`。直发消息不写入 MaiBot 聊天历史。此模式只改变发送方式，各平台的搜索和授权要求不变。
+默认直接发送未签名的图文跳转卡；开启「签名图文跳转卡」后，五个平台的跳转卡均先走同一签名接口。两种方式均通过 `napcat.http_url` 发送 OneBot `json` 段，不下载音频。该地址必须指向当前 QQ 账号所在的 NapCat 或 SnowLuma 的 **OneBot HTTP 服务**，并填写对应 `napcat.http_token`。直发消息不写入 MaiBot 聊天历史。此模式只改变发送方式，各平台的搜索和授权要求不变。
 
 ### B 站发送方式
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Tuple
 
 import asyncio
 import json
@@ -13,6 +13,7 @@ from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBa
 from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
 
 from .audio_cache import AudioCacheError, MusicAudioCache
+from .card_signer import CardSigner
 from .error_log import PluginErrorLog
 from .music_api import MusicSearchClient
 from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
@@ -20,7 +21,7 @@ from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, 
 from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page, qq_album_cover_url
 
 
-def _build_link_card_segment(song: SongInfo, url: str) -> Dict[str, Any]:
+def _build_link_card(song: SongInfo, url: str) -> Dict[str, Any]:
     platform_name = PLATFORM_NAMES[song.platform]
     title = song.name.strip() or f"{platform_name}分享"
     news = {
@@ -29,8 +30,7 @@ def _build_link_card_segment(song: SongInfo, url: str) -> Dict[str, Any]:
         "jumpUrl": url,
         "preview": qq_album_cover_url(song.album_mid) if song.platform == "qq" else "",
     }
-    card = {"app": "com.tencent.structmsg", "view": "news", "prompt": title, "meta": {"news": news}}
-    return {"type": "json", "data": {"data": json.dumps(card, ensure_ascii=False)}}
+    return {"app": "com.tencent.structmsg", "view": "news", "prompt": title, "meta": {"news": news}}
 
 
 # ===== 配置模型 =====
@@ -44,7 +44,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.10.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.11.0", description="配置版本", json_schema_extra={"label": "配置版本"})
 
 
 class MusicConfig(PluginConfigBase):
@@ -198,13 +198,28 @@ class QQMusicConfig(PluginConfigBase):
         description="qqmusic_key — QQ音乐登录凭证，搜索必需，账号权益影响可播放范围",
         json_schema_extra={"label": "登录凭证（qqmusic_key）", "hint": "QQ 音乐搜索需要同时填写登录账号和凭证。"},
     )
-    card_sign_url: str = Field(
-        default="", description="QQ 音乐可播卡的可信签名接口完整地址，仅 card 模式使用",
-        json_schema_extra={"label": "可播卡签名接口地址", "hint": "仅用于发送 QQ 音乐可播卡。"},
+
+
+class CardSignConfig(PluginConfigBase):
+    """音乐卡片和图文跳转卡共用的可信签名接口。"""
+
+    __ui_label__ = "卡片签名"
+    __ui_icon__ = "key"
+    __ui_order__ = 4
+
+    url: str = Field(
+        default="", description="可信卡片签名接口的完整 HTTP(S) 地址",
+        json_schema_extra={"label": "签名接口地址", "hint": "用于 QQ 和网易云可播卡，也可为图文跳转卡签名。"},
     )
-    card_sign_token: str = Field(
+    token: str = Field(
         default="", description="签名接口 Bearer Token，未启用鉴权可留空",
-        json_schema_extra={"label": "签名接口令牌", "hint": "填写 Bearer 令牌，未启用鉴权可留空。"},
+        json_schema_extra={
+            "label": "签名接口令牌", "hint": "未启用鉴权可留空，与 OneBot 令牌无关。", "input_type": "password",
+        },
+    )
+    sign_link_cards: bool = Field(
+        default=False, description="通过同一接口签名各平台的图文跳转卡",
+        json_schema_extra={"label": "签名图文跳转卡", "hint": "仅当签名服务支持提交 Ark 对象（type=ark）时开启。"},
     )
 
 
@@ -213,7 +228,7 @@ class NapCatConfig(PluginConfigBase):
 
     __ui_label__ = "OneBot HTTP 接口"
     __ui_icon__ = "server"
-    __ui_order__ = 4
+    __ui_order__ = 5
 
     http_url: str = Field(
         default="http://127.0.0.1:9999",
@@ -232,7 +247,7 @@ class QishuiConfig(PluginConfigBase):
 
     __ui_label__ = "汽水音乐"
     __ui_icon__ = "music"
-    __ui_order__ = 5
+    __ui_order__ = 6
 
     search_api_url: str = Field(
         default="", description="自建 SodaServer 基础地址，留空时只支持单曲链接",
@@ -249,7 +264,7 @@ class BilibiliConfig(PluginConfigBase):
 
     __ui_label__ = "B 站"
     __ui_icon__ = "video"
-    __ui_order__ = 6
+    __ui_order__ = 7
 
     output_mode: Literal["inherit", "voice", "video"] = Field(
         default="inherit",
@@ -271,6 +286,7 @@ class MusicPluginConfig(PluginConfigBase):
     music: MusicConfig = Field(default_factory=MusicConfig)
     netease: NeteaseConfig = Field(default_factory=NeteaseConfig)
     qq: QQMusicConfig = Field(default_factory=QQMusicConfig)
+    card_sign: CardSignConfig = Field(default_factory=CardSignConfig)
     napcat: NapCatConfig = Field(default_factory=NapCatConfig)
     qishui: QishuiConfig = Field(default_factory=QishuiConfig)
     bilibili: BilibiliConfig = Field(default_factory=BilibiliConfig)
@@ -293,6 +309,7 @@ class MusicPlugin(MaiBotPlugin):
     def __init__(self) -> None:
         super().__init__()
         self._api: MusicSearchClient | None = None
+        self._card_signer: CardSigner | None = None
         self._audio_cache: MusicAudioCache | None = None
         self._error_log: PluginErrorLog | None = None
         self._cache_cleanup_task: asyncio.Task[None] | None = None
@@ -304,6 +321,21 @@ class MusicPlugin(MaiBotPlugin):
         self._pending_lock = asyncio.Lock()
         # QQ 直连 OneBot 的目标缓存: stream_id -> {"group_id": ...} 或 {"user_id": ...}
         self._qq_direct_targets: dict[str, dict[str, str]] = {}
+
+    def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> Tuple[Dict[str, Any], bool]:
+        """将旧版 QQ 签名地址和令牌一并迁到独立配置节。"""
+        if config_data is not None and "card_sign" not in config_data:
+            qq = config_data.get("qq")
+            if isinstance(qq, Mapping):
+                migrated = {
+                    field: qq[legacy_field]
+                    for field, legacy_field in (("url", "card_sign_url"), ("token", "card_sign_token"))
+                    if legacy_field in qq
+                }
+                if migrated:
+                    normalized, _ = super().normalize_plugin_config({**config_data, "card_sign": migrated})
+                    return normalized, True
+        return super().normalize_plugin_config(config_data)
 
     def _clean_expired_pending(self) -> None:
         """清理已过期的待选状态。"""
@@ -334,10 +366,24 @@ class MusicPlugin(MaiBotPlugin):
                 napcat_token=self.config.napcat.http_token,
                 qishui_search_url=self.config.qishui.search_api_url,
                 qishui_search_key=self.config.qishui.search_api_key,
-                qq_card_sign_url=self.config.qq.card_sign_url,
-                qq_card_sign_token=self.config.qq.card_sign_token,
             )
         return self._api
+
+    def _get_card_signer(self) -> CardSigner:
+        if self._card_signer is None:
+            config = self.config.card_sign
+            self._card_signer = CardSigner(config.url, config.token)
+        return self._card_signer
+
+    async def _close_http_clients(self) -> None:
+        api, self._api = self._api, None
+        signer, self._card_signer = self._card_signer, None
+        try:
+            if api is not None:
+                await api.close()
+        finally:
+            if signer is not None:
+                await signer.close()
 
     async def _start_audio_cache(self) -> None:
         """按当前配置初始化语音和视频的共享缓存。"""
@@ -452,23 +498,9 @@ class MusicPlugin(MaiBotPlugin):
         return "\n".join(lines)
 
     async def _send_music_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        """以音乐卡片形式发送歌曲。
-
-        网易云音乐：通过 NapCat 平台型 music 段发送，只需 song_id，
-        NapCat 负责从网易云拉取音频和卡片展示信息。
-        QQ音乐：插件解析元数据和可播放直链，向配置的签名接口获取 Ark，
-        再通过 OneBot HTTP 原样发送 json 段。
-
-        Args:
-            song: SongInfo 对象。
-            stream_id: 目标消息流 ID。
-            silent: 是否静默处理失败（不向用户发送提示文本）。
-
-        Returns:
-            是否成功发送卡片。
-        """
-        if song.platform == "qq":
-            return await self._send_qq_music_card(song, stream_id, silent=silent)
+        """以可播卡发送歌曲；未配置签名服务时，网易云使用原有 music 段。"""
+        if song.platform == "qq" or (song.platform == "163" and self.config.card_sign.url.strip()):
+            return await self._send_ark_card(song, stream_id, mode="card", silent=silent)
         try:
             sent = await self.ctx.send.custom(
                 "music",
@@ -489,28 +521,44 @@ class MusicPlugin(MaiBotPlugin):
             await self.ctx.send.text(song.display(), stream_id)
         return False
 
-    async def _send_qq_music_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        """通过 OneBot HTTP 直发已签名的 QQ 音乐 Ark。"""
+    async def _send_ark_card(
+        self, song: SongInfo, stream_id: str, *, mode: Literal["card", "link_card"], silent: bool = False,
+    ) -> bool:
+        """通过 OneBot HTTP 直发可播卡或图文跳转卡的 Ark 原文。"""
+        label = "图文跳转卡" if mode == "link_card" else f"{PLATFORM_NAMES[song.platform]}可播卡"
         try:
+            link_card = None
+            if mode == "link_card":
+                url = public_song_page(song.platform, song.song_id)
+                if url is None:
+                    raise MusicAPIResponseError("原站歌曲标识无效。")
+                link_card = _build_link_card(song, url)
             if not self.config.napcat.http_url.strip():
-                raise MusicPlatformUnavailable("QQ 音乐可播卡需要配置 [napcat].http_url。")
+                raise MusicPlatformUnavailable("请配置 [napcat].http_url。")
             target = await self._resolve_qq_direct_target(stream_id)
             if target is None:
-                raise MusicPlatformUnavailable("没有找到当前会话的 QQ 发送目标。")
+                raise MusicPlatformUnavailable("没有找到当前会话的 QQ 目标。")
 
             api = self._get_api()
-            ark = await api.signed_qq_music_card(song)
+            if link_card is not None and not self.config.card_sign.sign_link_cards:
+                ark = json.dumps(link_card, ensure_ascii=False)
+            else:
+                signer = self._get_card_signer()
+                payload = (
+                    await api.music_card_payload(song) if link_card is None else {"type": "ark", "ark": link_card}
+                )
+                ark = await signer.sign(payload)
             message = [{"type": "json", "data": {"data": ark}}]
             sent, _ = await api.napcat_send_message(message, **target)
             if not sent:
                 raise MusicAPIResponseError("OneBot 未确认发送成功，请检查 OneBot HTTP 配置和日志。")
         except MusicAPIResponseError as exc:
-            self.ctx.logger.warning("QQ 音乐可播卡发送失败: song_id=%s: %s", song.song_id, exc)
+            self.ctx.logger.warning("%s发送失败: platform=%s song_id=%s: %s", label, song.platform, song.song_id, exc)
             if not silent:
-                await self.ctx.send.text(f"QQ 音乐可播卡发送失败：{exc}", stream_id)
+                await self.ctx.send.text(f"{label}发送失败：{exc}", stream_id)
             return False
 
-        self.ctx.logger.info("QQ 音乐已签名卡片已通过 OneBot 直发: song_id=%s", song.song_id)
+        self.ctx.logger.info("%s已通过 OneBot 直发: platform=%s song_id=%s", label, song.platform, song.song_id)
         return True
 
     def _remember_qq_direct_target(self, stream_id: str, message: dict[str, Any] | None) -> None:
@@ -702,33 +750,13 @@ class MusicPlugin(MaiBotPlugin):
         label = f"【{platform_name}】{song.display()}" if song.name else f"{platform_name}原站链接"
         return await self.ctx.send.text(f"{label}\n{url}", stream_id)
 
-    async def _send_link_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        url = public_song_page(song.platform, song.song_id)
-        if url is None:
-            self.ctx.logger.warning("无法生成图文跳转卡：歌曲标识无效: %s %s", song.platform, song.song_id)
-            if not silent:
-                await self.ctx.send.text("无法生成图文跳转卡：原站歌曲标识无效。", stream_id)
-            return False
-
-        target = await self._resolve_qq_direct_target(stream_id)
-        if target is None:
-            self.ctx.logger.warning("无法解析图文跳转卡的 QQ 发送目标: stream_id=%s", stream_id)
-            if not silent:
-                await self.ctx.send.text("无法发送图文跳转卡：没有找到当前会话的 QQ 目标。", stream_id)
-            return False
-
-        sent, _ = await self._get_api().napcat_send_message([_build_link_card_segment(song, url)], **target)
-        if not sent and not silent:
-            await self.ctx.send.text("图文跳转卡发送失败，请检查 OneBot HTTP 配置和插件日志。", stream_id)
-        return sent
-
     async def _send_song(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
         """按平台能力和播放配置发送语音、视频、卡片或原站链接。"""
         mode = self._send_mode(song)
         if mode == "video":
             return await self._send_bilibili_video(song, stream_id, silent=silent)
         if mode == "link_card":
-            return await self._send_link_card(song, stream_id, silent=silent)
+            return await self._send_ark_card(song, stream_id, mode="link_card", silent=silent)
         if mode == "original_page":
             return await self._send_original_page(song, stream_id)
         if mode == "card":
@@ -766,9 +794,7 @@ class MusicPlugin(MaiBotPlugin):
         """插件卸载，关闭 HTTP 客户端和缓存任务。"""
         try:
             await self._stop_audio_cache()
-            if self._api is not None:
-                await self._api.close()
-                self._api = None
+            await self._close_http_clients()
             self._pending_choices.clear()
         finally:
             if self._error_log is not None:
@@ -783,9 +809,7 @@ class MusicPlugin(MaiBotPlugin):
             return
 
         await self._stop_audio_cache()
-        if self._api is not None:
-            await self._api.close()
-            self._api = None
+        await self._close_http_clients()
         await self._start_audio_cache()
         self.ctx.logger.info("音乐插件配置已更新，API 客户端和音乐缓存已重置")
 
@@ -1054,7 +1078,7 @@ class MusicPlugin(MaiBotPlugin):
                     else:
                         result = (
                             f"已找到「{song.display()}」，但图文跳转卡发送失败。"
-                            "请检查 OneBot HTTP 配置和插件日志，不要重复调用本工具。"
+                            "请检查卡片签名配置、OneBot HTTP 配置和插件日志，不要重复调用本工具。"
                         )
                     return {"name": _TOOL_NAME, "content": result}
                 if sent:

@@ -544,10 +544,11 @@ async def test_send_music_card_netease_keeps_platform_segment() -> None:
 @pytest.mark.asyncio
 async def test_send_qq_music_card_resolves_target_via_chat_streams() -> None:
     api = types.SimpleNamespace(
-        signed_qq_music_card=AsyncMock(return_value="signed-ark-json"),
+        music_card_payload=AsyncMock(return_value={"type": "custom"}),
         napcat_send_message=AsyncMock(return_value=(True, {"status": "ok"})),
     )
     plugin = _make_card_plugin(api)
+    plugin._card_signer = types.SimpleNamespace(sign=AsyncMock(return_value="signed-ark-json"))
     plugin._ctx.chat = types.SimpleNamespace(
         get_all_streams=AsyncMock(
             return_value=[
@@ -578,6 +579,7 @@ async def test_send_qq_music_card_resolves_target_via_chat_streams() -> None:
 
     assert sent is True
     plugin._ctx.chat.get_all_streams.assert_awaited_once_with(platform="qq")
+    plugin._card_signer.sign.assert_awaited_once_with({"type": "custom"})
     api.napcat_send_message.assert_awaited_once_with(
         [{"type": "json", "data": {"data": "signed-ark-json"}}], group_id="111222",
     )

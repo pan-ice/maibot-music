@@ -17,7 +17,7 @@ import httpx
 from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
 from .platforms import PUBLIC_PLATFORMS
 from .public_sources import PublicMusicSources
-from .url_parser import QQ_SONG_PAGE_TEMPLATE, qq_album_cover_url
+from .url_parser import QQ_SONG_PAGE_TEMPLATE, public_song_page, qq_album_cover_url, split_http_url
 
 logger = logging.getLogger("maibot-music.api")
 
@@ -277,8 +277,6 @@ class MusicSearchClient:
         napcat_token: NapCat HTTP API 访问令牌。
         qishui_search_url: 可选的汽水音乐自建搜索服务地址。
         qishui_search_key: 汽水音乐自建搜索服务访问密钥。
-        qq_card_sign_url: QQ 音乐 Ark 签名接口完整地址。
-        qq_card_sign_token: 签名接口的可选 Bearer Token。
     """
 
     def __init__(
@@ -289,8 +287,6 @@ class MusicSearchClient:
         napcat_token: str = "",
         qishui_search_url: str = "",
         qishui_search_key: str = "",
-        qq_card_sign_url: str = "",
-        qq_card_sign_token: str = "",
     ) -> None:
         self._netease_cookie = netease_cookie or {}
         self._qq_cookie = {key: value.strip() for key, value in (qq_cookie or {}).items()}
@@ -350,12 +346,6 @@ class MusicSearchClient:
                 headers=napcat_headers,
                 timeout=_REQUEST_TIMEOUT,
             )
-        self._qq_card_sign_url = qq_card_sign_url.strip()
-        self._qq_card_sign_client: httpx.AsyncClient | None = None
-        if self._qq_card_sign_url:
-            token = qq_card_sign_token.strip()
-            headers = {"Authorization": f"Bearer {token}"} if token else {}
-            self._qq_card_sign_client = httpx.AsyncClient(headers=headers, timeout=_REQUEST_TIMEOUT, trust_env=False)
 
     async def close(self) -> None:
         """关闭 HTTP 客户端。"""
@@ -363,7 +353,6 @@ class MusicSearchClient:
             self._netease_client,
             self._qq_client,
             self._napcat_client,
-            self._qq_card_sign_client,
         ):
             if client is None:
                 continue
@@ -1156,7 +1145,7 @@ class MusicSearchClient:
         )
         return None
 
-    # ===== QQ 音乐卡片 =====
+    # ===== 音乐卡片元数据 =====
 
     async def qq_music_card(self, song: SongInfo) -> dict[str, str] | None:
         """解析 QQ 音乐卡片的歌曲元数据和播放地址。
@@ -1222,24 +1211,68 @@ class MusicSearchClient:
             "audio": audio,
         }
 
-    async def signed_qq_music_card(self, song: SongInfo) -> str:
-        """获取已签名的 Ark 原文，由 OneBot 作为 json 段透传。"""
-        signer = self._qq_card_sign_client
-        if signer is None:
-            raise MusicPlatformUnavailable("QQ 音乐可播卡需要配置 [qq].card_sign_url。")
+    async def netease_music_card(self, song: SongInfo) -> Dict[str, str] | None:
+        """补齐网易云单曲详情，并检查用于可播卡的音频直链。"""
+        url = public_song_page("163", song.song_id)
+        if url is None:
+            return None
         try:
-            url = httpx.URL(self._qq_card_sign_url)
-        except httpx.InvalidURL as exc:
-            raise MusicPlatformUnavailable("[qq].card_sign_url 不是有效的签名接口地址。") from exc
-        if url.scheme not in {"http", "https"} or not url.host or url.userinfo or url.fragment:
-            raise MusicPlatformUnavailable("[qq].card_sign_url 必须是无内嵌凭据和片段的 HTTP(S) 地址。")
+            response = await self._netease_client.get(
+                "https://music.163.com/api/song/detail/", params={"ids": f"[{song.song_id}]"},
+            )
+            response.raise_for_status()
+            data = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise MusicAPIResponseError(f"网易云歌曲详情接口返回 HTTP {exc.response.status_code}。") from exc
+        except httpx.RequestError as exc:
+            raise MusicAPIResponseError(f"网易云歌曲详情请求失败：{type(exc).__name__}。") from exc
+        except ValueError as exc:
+            raise MusicAPIResponseError("网易云歌曲详情接口未返回有效 JSON。") from exc
 
-        source = await self.qq_music_card(song)
+        songs = data.get("songs") if isinstance(data, dict) and data.get("code") == 200 else None
+        if not isinstance(songs, list) or (songs and not isinstance(songs[0], dict)):
+            raise MusicAPIResponseError("网易云歌曲详情响应格式无效。")
+        if not songs:
+            return None
+        detail = songs[0]
+        title = detail.get("name")
+        album = detail.get("album")
+        cover = album.get("picUrl") if isinstance(album, dict) else None
+        if not isinstance(title, str) or not title.strip() or not isinstance(cover, str) or not split_http_url(cover):
+            return None
+        artists = detail.get("artists")
+        singer = ", ".join(
+            artist["name"].strip() for artist in artists
+            if isinstance(artist, dict) and isinstance(artist.get("name"), str) and artist["name"].strip()
+        ) if isinstance(artists, list) else ""
+
+        audio = await self._get_netease_song_url(song.song_id, mp3_only=True)
+        if not audio or not split_http_url(audio):
+            audio = ""
+        else:
+            try:
+                check = await self._netease_client.head(audio, timeout=5.0)
+            except httpx.RequestError as exc:
+                raise MusicAPIResponseError(f"网易云播放地址校验失败：{type(exc).__name__}。") from exc
+            content_type = check.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if not check.is_success or not (content_type.startswith("audio/") or content_type == "application/octet-stream"):
+                audio = ""
+
+        return {"type": "custom", "url": url, "title": title.strip(), "image": cover, "content": singer, "audio": audio}
+
+    async def music_card_payload(self, song: SongInfo) -> Dict[str, str]:
+        """把可播卡的原站数据转换为各音乐源共用的 custom 请求。"""
+        if song.platform == "qq":
+            source = await self.qq_music_card(song)
+        elif song.platform == "163":
+            source = await self.netease_music_card(song)
+        else:
+            raise MusicPlatformUnavailable("该平台不提供可播卡，可用 link_card 模式发送原站跳转卡。")
         if source is None:
-            raise MusicAPIResponseError("QQ 音乐缺少生成卡片所需的标题或封面。")
+            raise MusicAPIResponseError("缺少生成卡片所需的标题或封面。")
         if not source["audio"]:
             raise MusicPlatformUnavailable("该歌曲没有可用的播放地址，可用 link_card 模式发送原站跳转卡。")
-        payload = {
+        return {
             "type": "custom",
             "url": source["url"],
             "audio": source["audio"],
@@ -1247,34 +1280,6 @@ class MusicSearchClient:
             "image": source["image"],
             "singer": source["content"],
         }
-        try:
-            response = await signer.post(url, json=payload)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise MusicAPIResponseError(f"QQ 音乐卡签名服务返回 HTTP {exc.response.status_code}。") from exc
-        except httpx.RequestError as exc:
-            raise MusicAPIResponseError(f"QQ 音乐卡签名请求失败：{type(exc).__name__}。") from exc
-
-        raw_ark = response.text
-        try:
-            ark = json.loads(raw_ark)
-            if isinstance(ark, str):
-                raw_ark = ark
-                ark = json.loads(raw_ark)
-        except ValueError as exc:
-            raise MusicAPIResponseError("QQ 音乐卡签名服务未返回有效 JSON。") from exc
-
-        config = ark.get("config") if isinstance(ark, dict) else None
-        if not (
-            isinstance(ark, dict)
-            and isinstance(ark.get("app"), str) and ark["app"].strip()
-            and isinstance(ark.get("view"), str) and ark["view"].strip()
-            and isinstance(ark.get("meta"), dict) and ark["meta"]
-            and isinstance(config, dict)
-            and isinstance(config.get("token"), str) and config["token"].strip()
-        ):
-            raise MusicAPIResponseError("QQ 音乐卡签名服务未返回带签名 token 的 Ark 卡片。")
-        return raw_ark
 
     async def _head_ok(self, url: str, timeout: float = 5.0) -> bool:
         """HEAD 校验音频直链是否可用。

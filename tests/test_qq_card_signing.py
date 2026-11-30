@@ -32,6 +32,28 @@ _ARK = json.dumps({
 }, ensure_ascii=False, indent=2)
 
 
+def test_signing_settings_move_out_of_qq_in_webui_and_config() -> None:
+    plugin = MusicPlugin()
+    sections = plugin.build_config_schema()["sections"]
+    assert set(sections["qq"]["fields"]) == {"uin", "qqmusic_key"}
+    assert sections["card_sign"]["title"] == "卡片签名"
+    assert sections["card_sign"]["fields"]["token"]["input_type"] == "password"
+
+    legacy_config = {
+        "plugin": {"config_version": "1.10.0"},
+        "qq": {"uin": "10001", "card_sign_url": _SIGN_URL, "card_sign_token": "old-token"},
+    }
+    migrated, changed = plugin.normalize_plugin_config(legacy_config)
+    assert changed
+    assert migrated["card_sign"] == {"url": _SIGN_URL, "token": "old-token", "sign_link_cards": False}
+    assert migrated["qq"] == {"uin": "10001", "qqmusic_key": ""}
+    assert "card_sign" not in legacy_config
+
+    current_url = "https://new-signer.test/cards"
+    current, _ = plugin.normalize_plugin_config({**legacy_config, "card_sign": {"url": current_url}})
+    assert current["card_sign"] == {"url": current_url, "token": "", "sign_link_cards": False}
+
+
 @asynccontextmanager
 async def _card_plugin(
     monkeypatch: pytest.MonkeyPatch,
@@ -49,8 +71,9 @@ async def _card_plugin(
     config = MusicPluginConfig()
     config.qq.uin = "10001"
     config.qq.qqmusic_key = "qq-cookie-token"
-    config.qq.card_sign_url = sign_url
-    config.qq.card_sign_token = "signer-token"
+    config.netease.MUSIC_U = "netease-cookie-token"
+    config.card_sign.url = sign_url
+    config.card_sign.token = "signer-token"
     config.napcat.http_url = "https://onebot.test"
     config.napcat.http_token = "onebot-token"
     plugin._plugin_config_instance = config
@@ -61,7 +84,7 @@ async def _card_plugin(
     try:
         yield plugin
     finally:
-        await api.close()
+        await plugin._close_http_clients()
 
 
 @pytest.mark.asyncio
@@ -100,7 +123,113 @@ async def test_qq_music_card_signs_then_sends_raw_ark(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "content_type", "expected"), [
+    (200, "audio/mpeg", True),
+    (404, "audio/mpeg", False),
+    (200, "text/html", False),
+])
+async def test_netease_music_card_uses_shared_signer_for_playable_audio(
+    monkeypatch: pytest.MonkeyPatch, status: int, content_type: str, expected: bool,
+) -> None:
+    requests: List[httpx.Request] = []
+    cover = "https://images.test/album.jpg"
+    audio = "https://cdn.test/song.mp3"
+    netease_ark = json.dumps({
+        **json.loads(_ARK), "meta": {"music": {"title": "网易云歌曲", "musicUrl": audio}},
+    }, ensure_ascii=False, indent=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/api/song/detail/":
+            assert request.url.params["ids"] == "[123]"
+            assert "MUSIC_U=netease-cookie-token" in request.headers["Cookie"]
+            return httpx.Response(200, json={"code": 200, "songs": [{
+                "name": "网易云歌曲", "artists": [{"name": "歌手"}], "album": {"picUrl": cover},
+            }]})
+        if request.url.path == "/eapi/api/song/enhance/player/url":
+            return httpx.Response(200, json={"code": 200, "data": [{"url": audio}]})
+        if request.url.host == "cdn.test":
+            assert request.method == "HEAD"
+            return httpx.Response(status, headers={"Content-Type": content_type})
+        if request.url.host == "signer.test":
+            return httpx.Response(200, text=netease_ark)
+        assert request.url.host == "onebot.test"
+        return httpx.Response(200, json={"retcode": 0})
+
+    async with _card_plugin(monkeypatch, handler) as plugin:
+        sent = await plugin._send_song(SongInfo("123", "", "", "", "163"), "stream")
+        assert sent is expected
+        plugin.ctx.send.custom.assert_not_awaited()
+        if expected:
+            plugin.ctx.send.text.assert_not_awaited()
+        else:
+            assert "没有可用的播放地址" in plugin.ctx.send.text.await_args.args[0]
+
+    assert [request.url.host for request in requests[:3]] == ["music.163.com", "interface.music.163.com", "cdn.test"]
+    if not expected:
+        assert len(requests) == 3
+        return
+    sign_request, send_request = requests[3:]
+    assert str(sign_request.url) == _SIGN_URL
+    assert sign_request.headers["Authorization"] == "Bearer signer-token"
+    assert "Cookie" not in sign_request.headers
+    assert json.loads(sign_request.content) == {
+        "type": "custom", "url": "https://music.163.com/song?id=123", "audio": audio,
+        "title": "网易云歌曲", "image": cover, "singer": "歌手",
+    }
+    assert json.loads(send_request.content)["message"] == [{"type": "json", "data": {"data": netease_ark}}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sign_link_cards", "status", "expected"), [
+    (False, 200, True),
+    (True, 200, True),
+    (True, 422, False),
+])
+async def test_link_card_can_use_shared_signer_without_fetching_audio(
+    monkeypatch: pytest.MonkeyPatch, sign_link_cards: bool, status: int, expected: bool,
+) -> None:
+    requests: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "signer.test":
+            payload = json.loads(request.content)
+            assert payload["type"] == "ark"
+            assert payload["ark"]["view"] == "news"
+            assert payload["ark"]["meta"]["news"]["jumpUrl"] == "https://www.bilibili.com/video/BV1xx411c7mD/?p=2"
+            signed = {**payload["ark"], "config": {"token": "link-ark-token"}}
+            return httpx.Response(status, text=json.dumps(signed, ensure_ascii=False, indent=2))
+        assert request.url.host == "onebot.test"
+        return httpx.Response(200, json={"retcode": 0})
+
+    async with _card_plugin(monkeypatch, handler) as plugin:
+        plugin.config.music.play_mode = "link_card"
+        plugin.config.card_sign.sign_link_cards = sign_link_cards
+        song = SongInfo("BV1xx411c7mD:2", "B 站投稿", "UP 主", "", "bilibili")
+        assert await plugin._send_song(song, "stream") is expected
+        plugin.ctx.send.custom.assert_not_awaited()
+        if not expected:
+            assert "卡片签名服务返回 HTTP 422" in plugin.ctx.send.text.await_args.args[0]
+
+    assert [request.url.host for request in requests] == (
+        (["signer.test"] if sign_link_cards else []) + (["onebot.test"] if expected else [])
+    )
+    if expected:
+        raw_ark = json.loads(requests[-1].content)["message"][0]["data"]["data"]
+        ark = json.loads(raw_ark)
+        assert ark["view"] == "news"
+        if sign_link_cards:
+            assert raw_ark == json.dumps({
+                **json.loads(requests[0].content)["ark"], "config": {"token": "link-ark-token"},
+            }, ensure_ascii=False, indent=2)
+        else:
+            assert "config" not in ark
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "body", "reason"), [
+    (302, "", "HTTP 302"),
     (502, "vkey=test-media-token", "HTTP 502"),
     (200, "<html>bad response</html>", "未返回有效 JSON"),
     (200, '{"app":"com.tencent.structmsg","view":"music","meta":{"music":{}}}', "未返回带签名 token"),
@@ -112,7 +241,8 @@ async def test_qq_music_card_rejects_signer_failure(
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(status, text=body)
+        headers = {"Location": "https://redirect.test/cards"} if status == 302 else {}
+        return httpx.Response(status, text=body, headers=headers)
 
     async with _card_plugin(monkeypatch, handler) as plugin:
         assert not await plugin._send_song(_SONG, "stream")
@@ -124,7 +254,7 @@ async def test_qq_music_card_rejects_signer_failure(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("sign_url", "source", "reason"), [
-    ("", _SOURCE, "[qq].card_sign_url"),
+    ("", _SOURCE, "[card_sign].url"),
     ("file:///ignored", _SOURCE, "HTTP(S) 地址"),
     (_SIGN_URL, None, "缺少生成卡片所需的标题或封面"),
     (_SIGN_URL, {**_SOURCE, "audio": ""}, "没有可用的播放地址"),
@@ -164,3 +294,24 @@ async def test_qq_music_card_onebot_rejection_does_not_fall_back(
             assert "OneBot 未确认发送成功" in plugin.ctx.send.text.await_args.args[0]
     assert [request.url.host for request in requests] == ["signer.test", "onebot.test"]
     assert "offline-ark-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_card_signer_is_recreated_on_config_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=_ARK)
+
+    async with _card_plugin(monkeypatch, handler) as plugin:
+        old_signer = plugin._get_card_signer()
+        await old_signer.sign({"type": "custom"})
+        plugin.config.card_sign.url = "https://new-signer.test/cards"
+        plugin.config.card_sign.token = "new-token"
+        await plugin.on_config_update("self", {}, "1.11.0")
+        assert old_signer._client.is_closed
+        await plugin._get_card_signer().sign({"type": "custom"})
+
+    assert [request.url.host for request in requests] == ["signer.test", "new-signer.test"]
+    assert [request.headers["Authorization"] for request in requests] == ["Bearer signer-token", "Bearer new-token"]

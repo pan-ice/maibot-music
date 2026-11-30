@@ -1,6 +1,6 @@
 [plugin]
 enabled = true
-config_version = "1.10.0"
+config_version = "1.11.0"
 
 [music]
 default_platform = "163"   # 163 / qq / qishui / bilibili / kugou
@@ -29,8 +29,11 @@ csrf_token = ""     # __csrf CSRF 令牌，与 MUSIC_U 配对
 [qq]
 uin = ""                # QQ音乐登录账号，搜索必需
 qqmusic_key = ""        # QQ音乐登录凭证，搜索必需，账号权益影响可播放范围
-card_sign_url = ""      # QQ 音乐可播卡的签名接口完整 HTTP(S) 地址；仅 card 模式需要
-card_sign_token = ""    # 签名接口的 Bearer Token；未启用鉴权可留空
+
+[card_sign]
+url = ""               # 共用的可信卡片签名接口完整 HTTP(S) 地址
+token = ""             # 签名接口的 Bearer Token；未启用鉴权可留空
+sign_link_cards = false  # 仅在签名接口支持 type=ark 时开启图文跳转卡签名
 
 [napcat]
 http_url = "http://127.0.0.1:9999"   # NapCat 或 SnowLuma 的 OneBot HTTP 地址，用于读取原始消息和发送卡片
