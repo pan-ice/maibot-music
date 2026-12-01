@@ -60,4 +60,9 @@ class CardSigner:
             and isinstance(config.get("token"), str) and config["token"].strip()
         ):
             raise MusicAPIResponseError("卡片签名服务未返回带签名 token 的 Ark 卡片。")
+        if payload.get("type") == "custom":
+            music = ark["meta"].get("music")
+            audio = music.get("musicUrl") if isinstance(music, dict) else None
+            if ark["view"] != "music" or not isinstance(audio, str) or not audio.strip():
+                raise MusicAPIResponseError("卡片签名服务未返回带播放地址的音乐 Ark。")
         return raw_ark

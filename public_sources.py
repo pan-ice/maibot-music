@@ -183,7 +183,8 @@ class PublicMusicSources:
         if public_song_page(platform, song_id) is None:
             raise ValueError("歌曲 ID 格式无效")
         if platform == "bilibili":
-            return await self._bilibili_audio_url(song_id)
+            urls = await self.bilibili_audio_urls(song_id)
+            return urls[0] if urls else None
         raise MusicPlatformUnavailable("当前平台仅支持发送原站链接")
 
     async def _bilibili_data(
@@ -276,13 +277,16 @@ class PublicMusicSources:
             return None
         return play_data
 
-    async def _bilibili_audio_url(self, song_id: str) -> str | None:
+    async def bilibili_audio_urls(self, song_id: str) -> List[str]:
+        """返回同一授权分 P 的完整 M4A 音轨地址，保留可用的备用 CDN。"""
+        if public_song_page("bilibili", song_id) is None:
+            raise ValueError("B站视频或分 P 标识无效")
         play_data = await self._bilibili_play_data(song_id, "audio")
         if play_data is None:
-            return None
+            return []
         tracks = _as_dict(play_data.get("dash")).get("audio")
         if not isinstance(tracks, list):
-            return None
+            return []
 
         candidates: List[str] = []
         for entry in tracks:
@@ -295,8 +299,7 @@ class PublicMusicSources:
             for url in [primary, *(backups if isinstance(backups, list) else [])]:
                 if isinstance(url, str) and is_public_media_url(url, "bilibili"):
                     candidates.append(url)
-        candidates.sort(key=lambda url: not (urlsplit(url).hostname or "").endswith(".bilivideo.com"))
-        return candidates[0] if candidates else None
+        return sorted(dict.fromkeys(candidates), key=lambda url: not (urlsplit(url).hostname or "").endswith(".bilivideo.com"))
 
     async def bilibili_video_url(self, song_id: str) -> str | None:
         """返回所选分 P 的完整 MP4 地址，不拼接分段或试看内容。"""

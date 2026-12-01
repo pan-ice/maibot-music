@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import AsyncIterator, Callable, Dict, Literal, ParamSpec, TypeVar
+from typing import AsyncIterator, Callable, Dict, Literal, ParamSpec, Tuple, TypeVar
 from urllib.parse import urljoin
 
 import asyncio
@@ -68,6 +68,10 @@ class AudioCacheError(Exception):
     """音频缓存操作失败。"""
 
 
+class _MediaCDNError(AudioCacheError):
+    """当前 CDN 地址或响应不可用，不代表整条音轨不可用。"""
+
+
 @dataclass(frozen=True)
 class _MpegFrameInfo:
     """MPEG Layer III 帧头信息。"""
@@ -125,8 +129,10 @@ class MusicAudioCache:
         if self._owns_client:
             await self._client.aclose()
 
-    async def get_or_download(self, platform: str, song_id: str, audio_url: str) -> Path:
-        """返回已加发送保护的缓存文件；缓存不存在时下载对应格式的音频。"""
+    async def get_or_download(self, platform: str, song_id: str, audio_url: str, *backup_urls: str) -> Path:
+        """返回已加发送保护的音频缓存；B 站可传入同一分 P 的备用地址。"""
+        if backup_urls and platform != "bilibili":
+            raise ValueError("仅 B 站音轨支持传入备用 CDN 地址")
         if platform == "kugou":
             audio_format = kugou_audio_format(audio_url)
             if audio_format is None:
@@ -138,13 +144,15 @@ class MusicAudioCache:
             except httpx.RequestError as exc:
                 raise AudioCacheError(f"酷狗音频 CDN 请求失败：{type(exc).__name__}") from None
         media_format: _MediaFormat = "m4a" if platform in M4A_PLATFORMS else "mp3"
-        return await self._get_or_download(platform, song_id, audio_url, media_format)
+        return await self._get_or_download(platform, song_id, audio_url, media_format, backup_urls)
 
     async def get_or_download_bilibili_video(self, song_id: str, video_url: str) -> Path:
         """返回已加发送保护的 B 站 MP4 缓存文件。"""
         return await self._get_or_download("bilibili", song_id, video_url, "mp4")
 
-    async def _get_or_download(self, platform: str, song_id: str, url: str, media_format: _MediaFormat) -> Path:
+    async def _get_or_download(
+        self, platform: str, song_id: str, url: str, media_format: _MediaFormat, backup_urls: Tuple[str, ...] = (),
+    ) -> Path:
         cache_key = f"{self._build_cache_key(platform, song_id)}.{media_format}"
         target_path = self.storage_dir / cache_key
         download_state = await self._acquire_download_state(cache_key)
@@ -166,7 +174,10 @@ class MusicAudioCache:
                     return target_path
 
                 try:
-                    await self._download(platform, song_id, url, target_path, media_format)
+                    if platform == "bilibili" and media_format == "m4a":
+                        await self._download_bilibili_audio(song_id, (url, *backup_urls), target_path)
+                    else:
+                        await self._download(platform, song_id, url, target_path, media_format)
                     async with self._state_lock:
                         await asyncio.to_thread(self._enforce_size_limit_sync, target_path)
                     return target_path
@@ -231,19 +242,30 @@ class MusicAudioCache:
                 yield response
             return
 
-        for _ in range(4):
+        for hop in range(4):
             if not is_public_media_url(url, platform):
-                raise AudioCacheError(f"{media_label}地址不属于所选平台的公开 CDN")
+                source = "重定向目标" if hop else "地址"
+                raise _MediaCDNError(f"{media_label}{source}不属于所选平台的公开 CDN")
             async with self._client.stream("GET", url, headers=headers, follow_redirects=False) as response:
                 if response.has_redirect_location:
                     try:
                         url = urljoin(url, response.headers["location"])
                     except ValueError:
-                        raise AudioCacheError(f"{media_label} CDN 返回无效的重定向地址") from None
+                        raise _MediaCDNError(f"{media_label} CDN 返回无效的重定向地址") from None
                     continue
                 yield response
                 return
-        raise AudioCacheError(f"{media_label} CDN 重定向次数过多")
+        raise _MediaCDNError(f"{media_label} CDN 重定向次数过多")
+
+    async def _download_bilibili_audio(self, song_id: str, urls: Tuple[str, ...], target_path: Path) -> None:
+        for attempt, url in enumerate(urls, start=1):
+            try:
+                await self._download("bilibili", song_id, url, target_path, "m4a")
+                return
+            except (_MediaCDNError, httpx.RequestError) as exc:
+                if attempt == len(urls):
+                    reason = str(exc) if isinstance(exc, _MediaCDNError) else type(exc).__name__
+                    raise AudioCacheError(f"本分 P 的 {attempt} 个音轨 CDN 地址均不可用，最后一次失败：{reason}") from None
 
     async def _download(
         self, platform: str, song_id: str, url: str, target_path: Path, media_format: _MediaFormat,
@@ -263,24 +285,24 @@ class MusicAudioCache:
         try:
             async with self._open_media_stream(url, headers, platform, media_label) as response:
                 if is_public_media and not response.is_success:
-                    raise AudioCacheError(f"{media_label} CDN 请求失败: HTTP {response.status_code}")
+                    raise _MediaCDNError(f"{media_label} CDN 请求失败: HTTP {response.status_code}")
                 response.raise_for_status()
                 if is_public_media and response.status_code == 206:
                     content_range = response.headers.get("content-range", "")
                     requested_range = re.fullmatch(r"bytes 0-([0-9]+)/([0-9]+)", content_range)
                     if not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
                         media_item = "视频" if media_format == "mp4" else "音轨"
-                        raise AudioCacheError(f"{media_label} CDN 未返回完整{media_item}")
+                        raise _MediaCDNError(f"{media_label} CDN 未返回完整{media_item}")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type and content_type not in _MEDIA_CONTENT_TYPES[media_format]:
-                    raise AudioCacheError(f"{media_label}响应不是 {media_format.upper()}: {content_type}")
+                    raise _MediaCDNError(f"{media_label}响应不是 {media_format.upper()} 媒体")
 
                 content_length = response.headers.get("content-length")
                 if content_length:
                     try:
                         declared_size = int(content_length)
                     except ValueError as exc:
-                        raise AudioCacheError(f"{media_label}响应的 Content-Length 无效") from exc
+                        raise _MediaCDNError(f"{media_label}响应的 Content-Length 无效") from exc
                     if declared_size > self.max_file_size_bytes:
                         raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
                     if (expected_hash and response.headers.get("etag", "").lower() == f'"{expected_hash}"'
@@ -310,7 +332,7 @@ class MusicAudioCache:
             if digest is not None and digest.hexdigest() != expected_hash:
                 raise AudioCacheError("酷狗返回的音频与所选整曲文件不一致（可能是试听），未发送")
             if total_size == 0 or not await asyncio.to_thread(self._is_valid_cache_file, temp_path, media_format):
-                raise AudioCacheError(f"下载内容不是有效的 {media_format.upper()} 文件")
+                raise _MediaCDNError(f"下载内容不是有效的 {media_format.upper()} 文件")
 
             await asyncio.to_thread(temp_path.replace, target_path)
         except BaseException:

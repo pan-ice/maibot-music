@@ -350,6 +350,7 @@ class MusicSearchClient:
                 base_url=self._napcat_url,
                 headers=napcat_headers,
                 timeout=_REQUEST_TIMEOUT,
+                trust_env=False,
             )
 
     async def close(self) -> None:
@@ -827,6 +828,9 @@ class MusicSearchClient:
         """返回获准下载的音源及用来校验整曲文件的曲目标识。"""
         return await self._kugou.resolve(song_id)
 
+    async def get_bilibili_audio_urls(self, song_id: str) -> List[str]:
+        return await self._public_sources.bilibili_audio_urls(song_id)
+
     async def get_bilibili_video_url(self, song_id: str) -> str | None:
         """获取 B 站公开投稿或指定分 P 的 MP4 地址。"""
         return await self._public_sources.bilibili_video_url(song_id)
@@ -1300,6 +1304,8 @@ class MusicSearchClient:
             source = await self.qq_music_card(song)
         elif song.platform == "163":
             source = await self.netease_music_card(song)
+        elif song.platform == "kugou":
+            source = await self._kugou.music_card(song)
         else:
             raise MusicPlatformUnavailable("该平台不提供可播卡，可用 link_card 模式发送原站跳转卡。")
         if source is None:

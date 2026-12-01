@@ -10,9 +10,9 @@ import re
 
 import httpx
 
-from .music_models import MusicPlaybackError
+from .music_models import MusicPlaybackError, SongInfo
 from .public_sources import PUBLIC_USER_AGENT
-from .url_parser import kugou_audio_format, public_song_page
+from .url_parser import is_public_media_url, kugou_audio_format, public_song_page
 
 KUGOU_COOKIE_NAMES = ("KuGoo", "kg_mid", "kg_dfid")
 _COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~A-Za-z0-9-]+")
@@ -40,6 +40,19 @@ def split_legacy_kugou_cookie(value: str) -> Dict[str, str]:
 class KugouAudio:
     song_id: str
     url: str = field(repr=False)
+    page_url: str
+    title: str
+    singer: str
+    cover_url: str
+
+
+def _cover_url(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    url = value.strip().replace("{size}", "400")
+    if url.startswith("http://"):
+        url = "https://" + url.removeprefix("http://")
+    return url if is_public_media_url(url, "kugou") else ""
 
 
 @dataclass(frozen=True)
@@ -65,7 +78,7 @@ class _Recording:
             raise MusicPlaybackError("酷狗分享页未确认链接对应的专辑曲目。")
         return cls(file_hash.upper(), album_id, str(track.get("mixsongid") or ""))
 
-    def audio(self, body: bytes) -> KugouAudio:
+    def audio(self, body: bytes, page_url: str) -> KugouAudio:
         try:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError):
@@ -89,7 +102,13 @@ class _Recording:
         url = data.get("url")
         if not isinstance(url, str) or kugou_audio_format(url) is None:
             raise MusicPlaybackError("酷狗播放接口未提供可下载的官方 MP3/M4A 音频。")
-        return KugouAudio(f"{self.file_hash}:{album_id}", url)
+        title = data.get("songName")
+        singer = data.get("singerName") or data.get("author_name")
+        return KugouAudio(
+            f"{self.file_hash}:{album_id}", url, page_url,
+            title.strip() if isinstance(title, str) else "", singer.strip() if isinstance(singer, str) else "",
+            _cover_url(data.get("album_img")) or _cover_url(data.get("imgUrl")),
+        )
 
 
 class KugouPlayback:
@@ -101,7 +120,7 @@ class KugouPlayback:
 
     async def resolve(self, song_id: str) -> KugouAudio:
         if not self._cookie:
-            raise MusicPlaybackError("请先填写酷狗音乐的登录凭证（KuGoo），再发送酷狗语音。")
+            raise MusicPlaybackError("请先填写酷狗音乐的登录凭证（KuGoo），再发送酷狗语音或可播卡。")
         page = public_song_page("kugou", song_id)
         if not page:
             raise MusicPlaybackError("酷狗播放需要有效的单曲标识。")
@@ -111,7 +130,27 @@ class KugouPlayback:
         else:
             recording = _Recording(kind.upper(), identifier)
         params = {"cmd": "playInfo", "hash": recording.file_hash, "album_id": recording.album_id}
-        return recording.audio(await self._read(_PLAY_INFO, "酷狗播放接口", params=params))
+        return recording.audio(await self._read(_PLAY_INFO, "酷狗播放接口", params=params), page)
+
+    async def music_card(self, song: SongInfo) -> Dict[str, str]:
+        """用已核对的同一首单曲构卡；直链必须可在不带账号 Cookie 时访问。"""
+        track = await self.resolve(song.song_id)
+        title = song.name.strip() or track.title
+        if not title or not track.cover_url:
+            raise MusicPlaybackError("酷狗未提供生成可播卡所需的标题或封面。")
+        try:
+            response = await self._client.send(httpx.Request("HEAD", track.url), follow_redirects=False)
+        except httpx.RequestError as exc:
+            raise MusicPlaybackError(f"酷狗可播卡音频直链校验失败：{type(exc).__name__}。") from None
+        if response.status_code != 200:
+            raise MusicPlaybackError(f"酷狗音频直链未返回完整文件：HTTP {response.status_code}。")
+        media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        is_audio = (media_type.startswith("audio/") or media_type == "application/octet-stream"
+                    or (media_type == "video/mp4" and kugou_audio_format(track.url) == "m4a"))
+        if not is_audio or response.headers.get("Content-Length") == "0":
+            raise MusicPlaybackError("酷狗可播卡直链未返回音频文件。")
+        return {"type": "custom", "url": track.page_url, "audio": track.url, "title": title,
+                "image": track.cover_url, "content": song.artists.strip() or track.singer}
 
     async def _read(self, url: str, operation: str, *, params: Dict[str, str] | None = None) -> bytes:
         headers = {"User-Agent": PUBLIC_USER_AGENT, "Referer": "https://www.kugou.com/"}

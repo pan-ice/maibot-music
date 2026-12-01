@@ -323,8 +323,9 @@ async def test_platform_alias_does_not_match_song_title_prefix() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_selects_explicit_kugou_and_reports_link_not_playback() -> None:
+async def test_kugou_voice_without_cookie_reports_link_not_playback() -> None:
     plugin = _plugin()
+    plugin.config.music.play_mode = "voice"
     song = SongInfo(f"{_KUGOU_HASH}:0", "测试歌曲", "", "", "kugou")
     plugin._api = SimpleNamespace(search=AsyncMock(return_value=[song]))
 
@@ -349,7 +350,8 @@ async def test_command_can_process_bilibili_url_without_auto_parse() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override", [False, True], ids=["inherit", "separate-voice"])
-async def test_bilibili_voice_sends_the_cached_m4a_reference(override: bool) -> None:
+@pytest.mark.parametrize("delivered", [True, False], ids=["delivered", "adapter-rejected"])
+async def test_bilibili_voice_sends_the_cached_m4a_reference(override: bool, delivered: bool) -> None:
     plugin = _plugin()
     music = plugin.config.music
     music.play_mode = "link_card" if override else "voice"
@@ -358,16 +360,84 @@ async def test_bilibili_voice_sends_the_cached_m4a_reference(override: bool) -> 
     url = "https://cdn.bilivideo.com/audio.m4s"
     reference = f"/shared/bilibili_{_BVID}.m4a"
     path = Path(f"bilibili_{_BVID}.m4a")
-    plugin._api = SimpleNamespace(get_song_url=AsyncMock(return_value=url))
+    plugin._api = SimpleNamespace(get_bilibili_audio_urls=AsyncMock(return_value=[url]))
     plugin._audio_cache = SimpleNamespace(
         get_or_download=AsyncMock(return_value=path), napcat_path=Mock(return_value=reference), release=AsyncMock(),
     )
-    plugin.ctx.send.custom = AsyncMock(return_value=True)
+    plugin.ctx.send.custom = AsyncMock(return_value=delivered)
 
-    assert await plugin._send_song(SongInfo(_BVID, "音乐视频", "", "", "bilibili"), "stream")
-    plugin._api.get_song_url.assert_awaited_once_with(_BVID, "bilibili", "", mp3_only=False)
+    assert await plugin._send_song(SongInfo(_BVID, "音乐视频", "", "", "bilibili"), "stream") is delivered
+    plugin._api.get_bilibili_audio_urls.assert_awaited_once_with(_BVID)
     plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": reference}, "stream")
     plugin._audio_cache.release.assert_awaited_once_with(path)
+    if not delivered:
+        assert "音轨已缓存，但适配器未确认语音发送" in plugin.ctx.send.text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_tool", [False, True], ids=["command", "tool"])
+@pytest.mark.parametrize("outcome", ["primary", "backup", "blocked"])
+async def test_bilibili_voice_uses_only_playable_mirrors_of_the_selected_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_tool: bool, outcome: str,
+) -> None:
+    song = SongInfo(f"{_BVID}:2", "风之子", "", "", "bilibili")
+    primary = "https://primary.bilivideo.com/audio.m4s?ticket=private-ticket"
+    backup = "https://backup.bilivideo.cn/audio.m4s?ticket=private-ticket"
+    untrusted = "https://unlisted.example/audio.m4s?ticket=private-ticket"
+    audio = b"\x00\x00\x00\x14ftypM4A \x00\x00\x00\x00isom\x00\x00\x00\x0cmdatmp4a"
+    cdn_hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bilibili.com":
+            assert request.headers["Cookie"] == f"SESSDATA={_BILI_SESSDATA}"
+            if request.url.path.endswith("/view"):
+                return httpx.Response(200, json={"code": 0, "data": {"cid": 20, "pages": [{"page": 2, "cid": 21}]}})
+            assert request.url.path.endswith("/playurl") and request.url.params["cid"] == "21"
+            return httpx.Response(200, json={"code": 0, "data": {"dash": {"audio": [
+                {"mimeType": "audio/mp4", "baseUrl": primary, "backupUrl": [primary, untrusted, backup]},
+            ]}}})
+        assert str(request.url) in {primary, backup}
+        assert "Cookie" not in request.headers
+        assert request.headers["Referer"] == f"https://www.bilibili.com/video/{_BVID}/?p=2"
+        cdn_hosts.append(request.url.host)
+        if outcome == "blocked" or (outcome == "backup" and str(request.url) == primary):
+            return httpx.Response(302, headers={"Location": untrusted})
+        return httpx.Response(200, content=audio, headers={"Content-Type": "audio/mp4"})
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: client_class(transport=httpx.MockTransport(handler), **options))
+    plugin = _plugin()
+    plugin.config.bilibili.output_mode = "voice"
+    plugin.config.bilibili.sessdata = _BILI_SESSDATA
+    plugin.config.music.cache_storage_dir = str(tmp_path)
+    plugin.config.music.cache_napcat_dir = "/shared"
+    plugin.ctx.send.custom = AsyncMock(return_value=True)
+    monkeypatch.setattr(plugin._get_api(), "search", AsyncMock(return_value=[song]))
+    await plugin._start_audio_cache()
+    try:
+        if use_tool:
+            result = await plugin.handle_search_music(query=song.name, platform="B站", stream_id="stream")
+            receipt = result["content"]
+            plugin.ctx.send.text.assert_not_awaited()
+        else:
+            sent, receipt, _ = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 B站 {song.name}")
+            assert sent == (outcome != "blocked")
+        if outcome == "blocked":
+            assert "CDN" in receipt and "未能发送B站音频（语音），请查看插件日志" not in receipt
+            assert "private-ticket" not in receipt and _BILI_SESSDATA not in receipt
+            plugin.ctx.send.custom.assert_not_awaited()
+            assert not list(tmp_path.iterdir())
+            if not use_tool:
+                plugin.ctx.send.text.assert_awaited_once_with(receipt, "stream")
+        else:
+            assert "已发送B站音频（语音）" in receipt
+            cached, = tmp_path.iterdir()
+            assert cached.read_bytes() == audio
+            plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": f"/shared/{cached.name}"}, "stream")
+        assert cdn_hosts == (["primary.bilivideo.com"] if outcome == "primary" else ["primary.bilivideo.com", "backup.bilivideo.cn"])
+    finally:
+        await plugin._stop_audio_cache()
+        await plugin._close_http_clients()
 
 
 @pytest.mark.asyncio
@@ -444,7 +514,7 @@ async def test_bilibili_playback_access_failure_explains_sessdata_without_sendin
         search=AsyncMock(return_value=[SongInfo(_BVID, "音乐视频", "", "", "bilibili")]),
         get_bilibili_denied_ids=AsyncMock(return_value=set()),
         get_bilibili_video_url=AsyncMock(side_effect=BilibiliAccessError(reason)),
-        get_song_url=AsyncMock(side_effect=BilibiliAccessError(reason)),
+        get_bilibili_audio_urls=AsyncMock(side_effect=BilibiliAccessError(reason)),
     )
     plugin._audio_cache = SimpleNamespace(get_or_download=AsyncMock(), get_or_download_bilibili_video=AsyncMock())
     plugin.ctx.send.custom = AsyncMock()

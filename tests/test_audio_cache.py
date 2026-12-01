@@ -92,6 +92,29 @@ async def test_public_audio_redirect_must_remain_on_platform_cdn(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "size-limit"])
+async def test_bilibili_audio_retries_network_but_not_cache_limits(tmp_path: Path, failure: str) -> None:
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if failure == "timeout":
+            raise httpx.ReadTimeout(str(request.url))
+        return httpx.Response(200, headers={"Content-Type": "audio/mp4"}, content=_M4A_DATA)
+
+    cache = _build_cache(tmp_path, httpx.MockTransport(handler), max_file_size_bytes=1)
+    try:
+        with pytest.raises(AudioCacheError, match="ReadTimeout" if failure == "timeout" else "单文件大小限制") as error:
+            await cache.get_or_download("bilibili", "BV1GJ411x7h7", "https://first.bilivideo.com/a.m4s?ticket=private",
+                                        "https://second.bilivideo.com/a.m4s?ticket=private")
+        assert "private" not in str(error.value)
+        assert hosts == (["first.bilivideo.com", "second.bilivideo.com"] if failure == "timeout" else ["first.bilivideo.com"])
+        assert not list(tmp_path.iterdir())
+    finally:
+        await cache._client.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("extension", "mime", "content"), [("mp3", "audio/mpeg", _MP3_DATA),
                                                           ("m4a", "audio/mp4", _M4A_DATA)])
 async def test_kugou_media_is_downloaded_without_login_cookie(

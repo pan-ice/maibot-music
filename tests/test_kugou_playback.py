@@ -113,7 +113,7 @@ def test_legacy_cookie_migrates_only_playback_fields_and_keeps_explicit_edits(ex
     normalized, changed = plugin.normalize_plugin_config(config)
     assert changed and normalized["kugou"] == {**_COOKIES, **explicit}
     assert plugin.normalize_plugin_config(normalized) == (normalized, False)
-    assert "kugou" not in plugin.get_webui_config_schema()["sections"]["music"]["fields"]["platform_priority"]["choices"]
+    assert "kugou" in plugin.get_webui_config_schema()["sections"]["music"]["fields"]["platform_priority"]["choices"]
 
 
 @pytest.mark.parametrize(("name", "value"), [
@@ -186,7 +186,7 @@ async def test_kugou_voice_starts_cache_without_changing_other_send_modes(tmp_pa
     plugin = MusicPlugin()
     plugin._plugin_config_instance = MusicPluginConfig()
     plugin.config.kugou.KuGoo = _COOKIES["KuGoo"]
-    assert plugin._send_mode(_SONG) == "original_page"
+    assert plugin._send_mode(_SONG) == "card"
     plugin.config.music.play_mode = "link_card"
     assert plugin._send_mode(_SONG) == "link_card"
     plugin.config.music.play_mode = "voice"

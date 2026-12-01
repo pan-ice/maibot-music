@@ -52,7 +52,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.21.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.23.0", description="配置版本", json_schema_extra={"label": "配置版本"})
 
 
 class ArtistAliasConfig(PluginConfigBase):
@@ -87,17 +87,18 @@ class MusicConfig(PluginConfigBase):
     __ui_icon__ = "music"
     __ui_order__ = 1
 
-    platform_priority: List[Literal["163", "qq", "bilibili"]] = Field(
+    platform_priority: List[Literal["163", "qq", "kugou", "bilibili"]] = Field(
         default_factory=list,
         description="未指定平台时只按此顺序搜索和换源；留空则不搜索",
         json_schema_extra={
             "label": "点歌平台优先级",
-            "hint": "保存平台登录配置后重新打开本页，再添加平台并拖动排序。酷狗支持指定搜索，不参与自动搜索。",
+            "hint": "保存平台登录凭证后重新打开本页，再添加平台并拖动排序。未加入的平台不会自动搜索。",
             "placeholder": "选择已填写 Cookie 的平台",
             "i18n": {
                 "zh-CN": {
                     "choice:163": "网易云音乐",
                     "choice:qq": "QQ 音乐",
+                    "choice:kugou": "酷狗音乐",
                     "choice:bilibili": "B 站",
                 },
             },
@@ -181,13 +182,13 @@ class MusicConfig(PluginConfigBase):
     )
     play_mode: Literal["voice", "card", "link_card"] = Field(
         default="card",
-        description="发送模式: voice(语音)、card(音乐卡片 / 原站链接)、link_card(图文跳转卡)",
+        description="发送方式：语音、音乐可播卡（B 站跟随时发原站链接）或图文跳转卡。",
         json_schema_extra={
             "label": "歌曲发送方式",
             "i18n": {
                 "zh-CN": {
                     "choice:voice": "语音",
-                    "choice:card": "音乐卡片或原站链接",
+                    "choice:card": "音乐可播卡（B 站发原站链接）",
                     "choice:link_card": "图文跳转卡",
                 },
             },
@@ -288,7 +289,7 @@ class KugouConfig(PluginConfigBase):
     __ui_order__ = 4
 
     KuGoo: str = Field(
-        default="", repr=False, description="酷狗网页登录凭证，仅用于语音播放账号有权收听的单曲。",
+        default="", repr=False, description="酷狗网页登录凭证；填写后可将酷狗加入点歌优先级，凭证仅发送给播放接口。",
         json_schema_extra={
             "label": "登录凭证（KuGoo）", "input_type": "password",
             "hint": "在已登录的酷狗单曲页按 F12 → 应用 → Cookie，复制 KuGoo 的完整原值，不带 KuGoo=，不要解码。",
@@ -328,7 +329,7 @@ class CardSignConfig(PluginConfigBase):
 
     url: str = Field(
         default="", description="可信卡片签名接口的完整 HTTP(S) 地址",
-        json_schema_extra={"label": "签名接口地址", "hint": "用于 QQ 和网易云可播卡，也可为图文跳转卡签名。"},
+        json_schema_extra={"label": "签名接口地址", "hint": "QQ 音乐和酷狗可播卡必填；网易云可播卡和图文跳转卡也可共用此接口。"},
     )
     token: str = Field(
         default="", description="签名接口 Bearer Token，未启用鉴权可留空",
@@ -395,12 +396,14 @@ class BilibiliConfig(PluginConfigBase):
         return normalize_bilibili_sessdata(value)
 
 
-def _cookie_platforms(music_u: str, uin: str, qqmusic_key: str, sessdata: str) -> List[str]:
+def _cookie_platforms(music_u: str, uin: str, qqmusic_key: str, kugou_login: str, sessdata: str) -> List[str]:
     platforms = []
     if music_u.strip():
         platforms.append("163")
     if uin.strip() and qqmusic_key.strip():
         platforms.append("qq")
+    if kugou_login:
+        platforms.append("kugou")
     if sessdata:
         platforms.append("bilibili")
     return platforms
@@ -426,12 +429,12 @@ class MusicPluginConfig(PluginConfigBase):
         if len(priority) != len(set(priority)):
             raise ValueError("点歌平台优先级中不能重复添加同一平台")
         available = _cookie_platforms(
-            self.netease.MUSIC_U, self.qq.uin, self.qq.qqmusic_key, self.bilibili.sessdata,
+            self.netease.MUSIC_U, self.qq.uin, self.qq.qqmusic_key, self.kugou.KuGoo, self.bilibili.sessdata,
         )
         for platform in priority:
             if platform not in available:
                 fields = {
-                    "163": "MUSIC_U", "qq": "uin 和 qqmusic_key", "bilibili": "SESSDATA",
+                    "163": "MUSIC_U", "qq": "uin 和 qqmusic_key", "kugou": "KuGoo", "bilibili": "SESSDATA",
                 }[platform]
                 raise ValueError(f"请填写{PLATFORM_NAMES[platform]}的 {fields}，或将该平台从点歌平台优先级中移除")
         return self
@@ -492,9 +495,13 @@ class MusicPlugin(MaiBotPlugin):
         if config_data is not None and isinstance(legacy_kugou := config_data.get("kugou"), Mapping):
             if "cookie" in legacy_kugou:
                 cookie_fields = split_legacy_kugou_cookie(legacy_kugou["cookie"])
-                config_data = {**config_data, "kugou": {**cookie_fields, **legacy_kugou}}
-            if {"purchase_api_url", "userid", "token"} & legacy_kugou.keys() and isinstance(
-                music_config := config_data.get("music"), Mapping,
+                legacy_kugou = {**cookie_fields, **legacy_kugou}
+                config_data = {**config_data, "kugou": legacy_kugou}
+            login = legacy_kugou.get("KuGoo", "")
+            if (
+                {"cookie", "purchase_api_url", "userid", "token"} & legacy_kugou.keys()
+                and isinstance(login, str) and not login.strip(" ")
+                and isinstance(music_config := config_data.get("music"), Mapping)
             ):
                 priority = music_config.get("platform_priority")
                 if isinstance(priority, list) and "kugou" in priority:
@@ -503,7 +510,7 @@ class MusicPlugin(MaiBotPlugin):
         normalized, changed = super().normalize_plugin_config(config_data)
         self._webui_priority_choices = _cookie_platforms(
             normalized["netease"]["MUSIC_U"], normalized["qq"]["uin"], normalized["qq"]["qqmusic_key"],
-            normalized["bilibili"]["sessdata"],
+            normalized["kugou"]["KuGoo"], normalized["bilibili"]["sessdata"],
         )
         return normalized, changed or bool(migrated)
 
@@ -666,7 +673,7 @@ class MusicPlugin(MaiBotPlugin):
 
     async def _send_music_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
         """以可播卡发送歌曲；未配置签名服务时，网易云使用原有 music 段。"""
-        if song.platform == "qq" or (song.platform == "163" and self.config.card_sign.url.strip()):
+        if song.platform in {"qq", "kugou"} or (song.platform == "163" and self.config.card_sign.url.strip()):
             return await self._send_ark_card(song, stream_id, mode="card", silent=silent)
         try:
             sent = await self.ctx.send.custom(
@@ -720,6 +727,8 @@ class MusicPlugin(MaiBotPlugin):
             if not sent:
                 raise MusicAPIResponseError("OneBot 未确认发送成功，请检查 OneBot HTTP 配置和日志。")
         except MusicAPIResponseError as exc:
+            if silent and mode == "card" and isinstance(exc, MusicPlatformUnavailable):
+                raise
             self.ctx.logger.warning("%s发送失败: platform=%s song_id=%s: %s", label, song.platform, song.song_id, exc)
             if not silent:
                 await self.ctx.send.text(f"{label}发送失败：{exc}", stream_id)
@@ -805,11 +814,7 @@ class MusicPlugin(MaiBotPlugin):
         cache_path = None
         try:
             if song.platform in M4A_PLATFORMS and voice_source != "local":
-                if not silent:
-                    await self.ctx.send.text(
-                        f"{PLATFORM_NAMES[song.platform]}语音需要使用本地缓存（voice_source=local）", stream_id,
-                    )
-                return False
+                raise MusicPlaybackError(f"{PLATFORM_NAMES[song.platform]}语音需要使用本地缓存（voice_source=local）")
 
             api = self._get_api()
 
@@ -822,7 +827,13 @@ class MusicPlugin(MaiBotPlugin):
                     media_id = detail.media_id
 
             cache_id = song.song_id
-            if song.platform == "kugou":
+            backup_urls: List[str] = []
+            if song.platform == "bilibili":
+                audio_urls = await api.get_bilibili_audio_urls(song.song_id)
+                if not audio_urls:
+                    raise MusicPlaybackError("B 站未提供所选分 P 可用的完整 M4A 音轨。")
+                audio_url, *backup_urls = audio_urls
+            elif song.platform == "kugou":
                 source = await api.get_kugou_audio(song.song_id)
                 cache_id, audio_url = source.song_id, source.url
             else:
@@ -845,8 +856,8 @@ class MusicPlugin(MaiBotPlugin):
             voice_reference = audio_url
             if voice_source == "local":
                 if audio_cache is None:
-                    raise RuntimeError("本地音乐缓存尚未初始化")
-                cache_path = await audio_cache.get_or_download(song.platform, cache_id, audio_url)
+                    raise AudioCacheError("本地音乐缓存尚未初始化")
+                cache_path = await audio_cache.get_or_download(song.platform, cache_id, audio_url, *backup_urls)
                 voice_reference = audio_cache.napcat_path(cache_path)
 
             sent = await self.ctx.send.custom(
@@ -863,6 +874,8 @@ class MusicPlugin(MaiBotPlugin):
                 song.song_id,
                 voice_source,
             )
+            if song.platform == "bilibili":
+                raise MusicPlaybackError("B 站音轨已缓存，但适配器未确认语音发送。请检查共享缓存目录和适配器日志。")
             if not silent:
                 await self.ctx.send.text(song.display(), stream_id)
             return False
@@ -911,7 +924,7 @@ class MusicPlugin(MaiBotPlugin):
             if override != "inherit":
                 return override
         mode = self.config.music.play_mode
-        if mode == "card" and song.platform in PUBLIC_PLATFORMS:
+        if mode == "card" and song.platform == "bilibili":
             return "original_page"
         if mode == "voice" and song.platform == "kugou" and not self.config.kugou.KuGoo:
             return "original_page"
@@ -947,6 +960,8 @@ class MusicPlugin(MaiBotPlugin):
             await self.ctx.send.text(str(exc), stream_id)
             return False
         except AudioCacheError as exc:
+            if silent and song.platform == "bilibili":
+                raise MusicPlaybackError(f"B站语音发送失败：{exc}") from exc
             self.ctx.logger.warning("缓存音乐音频失败: %s %s: %s", song.platform, song.song_id, exc)
             if not silent and song.platform in PUBLIC_PLATFORMS:
                 await self.ctx.send.text(f"{PLATFORM_NAMES[song.platform]}语音发送失败：{exc}", stream_id)
@@ -1185,7 +1200,7 @@ class MusicPlugin(MaiBotPlugin):
         async for candidate in self._song_sources(song, search, platforms):
             try:
                 sent = await self._send_song(candidate, stream_id, silent=True)
-            except MusicPlaybackError as exc:
+            except MusicPlatformUnavailable as exc:
                 if candidate is song:
                     access_error = str(exc)
                 self.ctx.logger.warning("媒体访问失败: %s %s: %s", candidate.platform, candidate.song_id, exc)
@@ -1270,7 +1285,7 @@ class MusicPlugin(MaiBotPlugin):
             song = SongInfo(resolved[1], "", "", "", resolved[0])
             try:
                 sent = await self._send_song(song, stream_id, silent=for_tool)
-            except MusicPlaybackError as exc:
+            except MusicPlatformUnavailable as exc:
                 self.ctx.logger.warning("媒体访问失败: %s %s: %s", song.platform, song.song_id, exc)
                 return await reject(str(exc))
             return sent, self._delivery_message(song, sent)

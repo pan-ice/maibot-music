@@ -393,14 +393,16 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
     config["qishui"] = {"search_api_key": "other-token"}
     config["card_sign"]["token"] = config["napcat"]["http_token"] = "other-token"
 
-    for music_u, uin, key, sessdata, eligible in [
-        ("  ", "10001", "", "  ", []), ("expired", "", "key-only", "", ["163"]),
-        ("", "10001", "not-a-valid-key", "", ["qq"]),
-        ("", "", "", "expired-bilibili-session", ["bilibili"]),
-        ("expired", "10001", "expired", "SESSDATA=expired%2Cvalue", ["163", "qq", "bilibili"]),
+    for music_u, uin, key, kugou_login, sessdata, eligible in [
+        ("  ", "10001", "", "  ", "  ", []), ("expired", "", "key-only", "", "", ["163"]),
+        ("", "10001", "not-a-valid-key", "", "", ["qq"]),
+        ("", "", "", "expired-kugou-login", "", ["kugou"]),
+        ("", "", "", "", "expired-bilibili-session", ["bilibili"]),
+        ("expired", "10001", "expired", "expired", "SESSDATA=expired%2Cvalue", ["163", "qq", "kugou", "bilibili"]),
     ]:
         config["netease"] = {"MUSIC_U": music_u}
         config["qq"] = {"uin": uin, "qqmusic_key": key}
+        config["kugou"] = {"KuGoo": kugou_login, "kg_mid": "device-only", "kg_dfid": "device-only"}
         config["bilibili"] = {"sessdata": sessdata}
         normalized, _ = plugin.normalize_plugin_config(config)
         assert normalized["music"]["platform_priority"] == []
@@ -416,47 +418,52 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
         "plugin", "music", "netease", "qq", "kugou", "bilibili", "card_sign", "napcat",
     ]
     assert field["i18n"]["zh-CN"]["choice:qq"] == "QQ 音乐"
+    assert field["i18n"]["zh-CN"]["choice:kugou"] == "酷狗音乐"
     assert field["i18n"]["zh-CN"]["choice:bilibili"] == "B 站"
     assert sections["bilibili"]["fields"]["sessdata"]["input_type"] == "password"
-    config["music"] = {"platform_priority": ["bilibili", "qq", "163"]}
+    config["music"] = {"platform_priority": ["bilibili", "kugou", "qq", "163"]}
     plugin.set_plugin_config(config)
-    assert plugin.config.music.platform_priority == ["bilibili", "qq", "163"]
+    assert plugin.config.music.platform_priority == ["bilibili", "kugou", "qq", "163"]
     assert plugin.config.bilibili.sessdata == "expired%2Cvalue"
     plugin._get_api.assert_not_called()
 
 
-@pytest.mark.parametrize(("legacy_priority", "remaining_priority"), [
-    (["kugou"], []), (["bilibili", "kugou", "qq"], ["bilibili", "qq"]),
+@pytest.mark.parametrize(("credentials", "expected_login"), [
+    ({}, ""), ({"KuGoo": "saved-login"}, "saved-login"), ({"cookie": "KuGoo=saved-login"}, "saved-login"),
+    ({"cookie": "KuGoo=saved-login", "KuGoo": "  "}, ""),
 ])
-def test_legacy_kugou_config_is_removed_from_priority(
-    legacy_priority: List[str], remaining_priority: List[str],
+def test_legacy_kugou_priority_depends_on_migrated_login(
+    credentials: Dict[str, str], expected_login: str,
 ) -> None:
     plugin = MusicPlugin()
     plugin._get_api = Mock(side_effect=AssertionError("配置检查不应联网"))
     config = plugin.build_default_config()
     config["plugin"]["config_version"] = "1.18.0"
-    config["kugou"] = {"purchase_api_url": "https://legacy.example.test", "userid": "123456", "token": "legacy-token"}
+    config["kugou"] = {"purchase_api_url": "https://legacy.example.test", "userid": "123456", "token": "legacy-token",
+                       **credentials}
     config["qq"] = {"uin": "10001", "qqmusic_key": "test-qq-key"}
     config["bilibili"]["sessdata"] = "test-bilibili-session"
-    config["music"]["platform_priority"] = legacy_priority
+    config["music"]["platform_priority"] = ["bilibili", "kugou", "qq"]
 
     normalized, changed = plugin.normalize_plugin_config(config)
 
     sections = plugin.get_webui_config_schema()["sections"]
     assert changed
-    assert normalized["kugou"] == {"KuGoo": "", "kg_mid": "", "kg_dfid": ""}
+    assert normalized["kugou"] == {"KuGoo": expected_login, "kg_mid": "", "kg_dfid": ""}
     kugou_fields = sections["kugou"]["fields"]
     assert list(kugou_fields) == ["KuGoo", "kg_mid", "kg_dfid"]
     assert all(field["input_type"] == "password" for field in kugou_fields.values())
-    assert normalized["music"]["platform_priority"] == remaining_priority
-    assert sections["music"]["fields"]["platform_priority"]["choices"] == ["qq", "bilibili"]
+    assert normalized["music"]["platform_priority"] == (["bilibili", "kugou", "qq"] if expected_login else ["bilibili", "qq"])
+    assert sections["music"]["fields"]["platform_priority"]["choices"] == (
+        ["qq", "kugou", "bilibili"] if expected_login else ["qq", "bilibili"]
+    )
     plugin._get_api.assert_not_called()
 
 
 @pytest.mark.parametrize(("priority", "music_u", "uin", "key", "reason"), [
     (["163"], "  ", "", "", "MUSIC_U"), (["qq"], "", "", "test-secret", "uin 和 qqmusic_key"),
     (["qq"], "", "10001", "  ", "uin 和 qqmusic_key"), (["qq", "qq"], "", "10001", "test-secret", "重复"),
-    (["bilibili"], "", "", "", "SESSDATA"), (["kugou"], "", "", "", "platform_priority"),
+    (["bilibili"], "", "", "", "SESSDATA"), (["kugou"], "", "", "", "KuGoo"),
     (["qishui"], "", "", "", "platform_priority"),
 ])
 def test_priority_rejects_ineligible_platforms_without_exposing_credentials(
@@ -466,6 +473,7 @@ def test_priority_rejects_ineligible_platforms_without_exposing_credentials(
     config = plugin.build_default_config()
     config.update(
         music={"platform_priority": priority}, qq={"uin": uin, "qqmusic_key": key},
+        kugou={"kg_mid": "test-secret", "kg_dfid": "test-secret"},
         netease={"MUSIC_U": music_u, "csrf_token": "test-secret"}, card_sign={"token": "test-secret"},
     )
     with pytest.raises(ValueError, match=reason) as error:
@@ -482,11 +490,14 @@ def test_bilibili_sessdata_rejects_multivalue_or_unsafe_input_without_echoing_it
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_tool", [False, True], ids=["command", "tool"])
-@pytest.mark.parametrize("priority", [[], ["qq"], ["qq", "163"], ["163", "qq"]])
+@pytest.mark.parametrize("priority", [[], ["qq"], ["qq", "163"], ["163", "qq"], ["kugou"], ["qq", "kugou", "163"]])
 async def test_unqualified_search_only_visits_listed_platforms_in_order(
     music_plugin: MusicPlugin, use_tool: bool, priority: List[str],
 ) -> None:
-    music_plugin.config.music.platform_priority = priority
+    config = music_plugin.config.model_dump()
+    config["kugou"]["KuGoo"] = "test-kugou-login"
+    config["music"]["platform_priority"] = priority
+    music_plugin.set_plugin_config(config)
     music_plugin._api.search.return_value = []
     if use_tool:
         message = (await music_plugin.handle_search_music(query="晴天", stream_id="stream"))["content"]

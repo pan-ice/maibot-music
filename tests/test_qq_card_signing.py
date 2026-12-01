@@ -30,6 +30,14 @@ _ARK = json.dumps({
     "config": {"token": "offline-ark-token"},
     "meta": {"music": {"title": _SONG.name, "musicUrl": _SOURCE["audio"]}},
 }, ensure_ascii=False, indent=2)
+_KG_HASH = "A" * 32
+_KG_AUDIO = "https://sharefs.kugou.com/music/track.mp3?ticket=offline-media-ticket"
+_KG_COVER = "https://imge.kugou.com/stdmusic/400/cover.jpg"
+_KG_INFO = {
+    "status": 1, "errcode": 0, "hash": _KG_HASH, "albumid": 42, "album_audio_id": 120,
+    "songName": "示例歌曲", "singerName": "示例歌手", "album_img": "http://imge.kugou.com/stdmusic/{size}/cover.jpg",
+    "imgUrl": "https://singerimg.kugou.com/{size}/artist.jpg", "url": _KG_AUDIO, "is_free_part": 0,
+}
 
 
 def test_signing_settings_move_out_of_qq_in_webui_and_config() -> None:
@@ -60,6 +68,7 @@ async def _card_plugin(
     handler: Callable[[httpx.Request], httpx.Response],
     *,
     sign_url: str = _SIGN_URL,
+    kugou_cookie: str = "offline-kugou-cookie",
 ) -> AsyncIterator[MusicPlugin]:
     client_class = httpx.AsyncClient
 
@@ -72,6 +81,7 @@ async def _card_plugin(
     config.qq.uin = "10001"
     config.qq.qqmusic_key = "qq-cookie-token"
     config.netease.MUSIC_U = "netease-cookie-token"
+    config.kugou.KuGoo = kugou_cookie
     config.card_sign.url = sign_url
     config.card_sign.token = "signer-token"
     config.napcat.http_url = "https://onebot.test"
@@ -120,6 +130,128 @@ async def test_qq_music_card_signs_then_sends_raw_ark(monkeypatch: pytest.Monkey
         target_key: 12345,
         "message": [{"type": "json", "data": {"data": _ARK}}],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("share_link", [False, True], ids=["command-search-group", "tool-share-private"])
+async def test_kugou_card_signs_its_own_track_and_sends_raw_music_ark(
+    monkeypatch: pytest.MonkeyPatch, share_link: bool,
+) -> None:
+    hosts = []
+    jump = ("https://www.kugou.com/mixsong/mix120.html" if share_link
+            else f"https://www.kugou.com/song/#hash={_KG_HASH}&album_id=42")
+    audio = _KG_AUDIO.replace(".mp3", ".m4a") if share_link else _KG_AUDIO
+    title = "示例歌曲" if share_link else "示例歌曲 (现场)"
+    cover = "https://singerimg.kugou.com/400/artist.jpg" if share_link else _KG_COVER
+    target = "user_id" if share_link else "group_id"
+    ark = json.dumps({"app": "com.tencent.structmsg", "view": "music", "config": {"token": "offline-signed"},
+                      "meta": {"music": {"title": title, "desc": "示例歌手", "jumpUrl": jump, "musicUrl": audio,
+                                         "preview": cover}}}, ensure_ascii=False, indent=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        hosts.append(host)
+        if host == "m.kugou.com":
+            assert request.headers["Cookie"] == "KuGoo=offline-kugou-cookie"
+            assert dict(request.url.params) == {"cmd": "playInfo", "hash": _KG_HASH, "album_id": "42"}
+            return httpx.Response(200, json={**_KG_INFO, "url": audio, "album_img": ""} if share_link else _KG_INFO)
+        assert "Cookie" not in request.headers
+        if host == "songsearch.kugou.com":
+            return httpx.Response(200, json={"status": 1, "data": {"lists": [
+                {"FileHash": _KG_HASH, "AlbumID": 42, "SongName": title, "SingerName": "示例歌手"},
+            ]}})
+        if host == "www.kugou.com":
+            rows = [{"hash": _KG_HASH, "album_id": "42", "encode_album_audio_id": "mix120", "mixsongid": 120}]
+            return httpx.Response(200, text=f"var dataFromSmarty = {json.dumps(rows)};")
+        if host == "sharefs.kugou.com":
+            assert request.method == "HEAD" and str(request.url) == audio
+            return httpx.Response(200, headers={"Content-Type": "video/mp4" if share_link else "audio/mpeg",
+                                               "Content-Length": "4096"})
+        if host == "signer.test":
+            assert request.headers["Authorization"] == "Bearer signer-token"
+            assert json.loads(request.content) == {
+                "type": "custom", "url": jump, "audio": audio, "title": title, "image": cover, "singer": "示例歌手",
+            }
+            return httpx.Response(200, text=ark)
+        assert host == "onebot.test"
+        assert request.url.path == ("/send_private_msg" if share_link else "/send_group_msg")
+        assert json.loads(request.content) == {target: 12345, "message": [{"type": "json", "data": {"data": ark}}]}
+        return httpx.Response(200, json={"status": "ok", "retcode": 0})
+
+    async with _card_plugin(monkeypatch, handler) as plugin:
+        plugin._qq_direct_targets["stream"] = {target: "12345"}
+        if share_link:
+            result = await plugin.handle_search_music(query=jump, platform="酷狗", stream_id="stream")
+            assert "已发送酷狗音乐可播卡" in result["content"]
+        else:
+            sent, receipt, _ = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 酷狗 {title}")
+            assert sent and "已发送酷狗音乐可播卡" in receipt
+        plugin.ctx.send.text.assert_not_awaited()
+        plugin.ctx.send.custom.assert_not_awaited()
+        plugin._get_api().qq_music_card.assert_not_awaited()
+    assert hosts == ["www.kugou.com" if share_link else "songsearch.kugou.com", "m.kugou.com", "sharefs.kugou.com",
+                     "signer.test", "onebot.test"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("cookie", "KuGoo"), ("signer", "[card_sign].url"), ("preview", "试听"), ("cover", "封面"),
+    ("cdn", "403"), ("not-audio", "音频"), ("empty", "音频"), ("wrong-ark", "音乐 Ark"),
+])
+async def test_kugou_card_does_not_send_a_link_or_an_unplayable_card(
+    monkeypatch: pytest.MonkeyPatch, failure: str, reason: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "m.kugou.com" and failure not in {"signer", "cookie"}:
+            media = dict(_KG_INFO)
+            if failure == "preview":
+                media["is_free_part"] = 1
+            elif failure == "cover":
+                media.update(album_img="https://elsewhere.test/cover.jpg", imgUrl=None)
+            return httpx.Response(200, json=media)
+        if request.url.host == "sharefs.kugou.com" and failure in {"cdn", "not-audio", "empty", "wrong-ark"}:
+            assert request.method == "HEAD"
+            return httpx.Response(403 if failure == "cdn" else 200, headers={
+                "Content-Type": "text/html" if failure == "not-audio" else "audio/mpeg",
+                "Content-Length": "0" if failure == "empty" else "4096",
+            })
+        if request.url.host == "signer.test" and failure == "wrong-ark":
+            return httpx.Response(200, json={"app": "com.tencent.structmsg", "view": "news", "config": {"token": "offline"},
+                                             "meta": {"news": {"title": "跳转卡"}}})
+        pytest.fail(f"不应请求 {request.url.host}")
+
+    async with _card_plugin(monkeypatch, handler, sign_url="" if failure == "signer" else _SIGN_URL,
+                            kugou_cookie="" if failure == "cookie" else "offline-kugou-cookie") as plugin:
+        song = SongInfo(f"{_KG_HASH}:42", "示例歌曲", "示例歌手", "", "kugou")
+        assert not await plugin._send_song(song, "stream")
+        plugin.ctx.send.custom.assert_not_awaited()
+        plugin.ctx.send.text.assert_awaited_once()
+        message = plugin.ctx.send.text.await_args.args[0]
+        assert reason in message and "https://" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_tool", [False, True], ids=["command-keyword", "tool-link"])
+async def test_kugou_card_reports_account_denial_to_the_requester(monkeypatch: pytest.MonkeyPatch, use_tool: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "songsearch.kugou.com" and not use_tool:
+            return httpx.Response(200, json={"status": 1, "data": {"lists": [
+                {"FileHash": _KG_HASH, "AlbumID": 42, "SongName": "示例歌曲", "SingerName": "示例歌手"},
+            ]}})
+        assert request.url.host == "m.kugou.com"
+        return httpx.Response(200, json={"status": 0, "error": "需要付费"})
+
+    async with _card_plugin(monkeypatch, handler) as plugin:
+        if use_tool:
+            jump = f"https://m.kugou.com/share/song.html?hash={_KG_HASH}&albumid=42"
+            result = await plugin.handle_search_music(query=jump, platform="酷狗", stream_id="stream")
+            assert "需要付费" in result["content"]
+            plugin.ctx.send.text.assert_not_awaited()
+        else:
+            sent, receipt, _ = await plugin.handle_music_command(stream_id="stream", text="/点歌 酷狗 示例歌曲 示例歌手")
+            assert not sent and "需要付费" in receipt
+            plugin.ctx.send.text.assert_awaited_once_with(receipt, "stream")
+        plugin.ctx.send.custom.assert_not_awaited()
 
 
 @pytest.mark.asyncio

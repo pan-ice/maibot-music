@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock
 
 import logging
 
-from maibot_music_test_target import music_api as _MODULE
+import anyio
 import pytest
+
+from maibot_music_test_target import music_api as _MODULE
 
 AlbumOwnership = _MODULE.AlbumOwnership
 MusicAPIResponseError = _MODULE.MusicAPIResponseError
@@ -41,6 +43,27 @@ def make_client() -> MusicSearchClient:
         "qqmusic_key": "configured-key",
     }
     return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scheme", "port"), [("http", 80), ("https", 443)])
+async def test_onebot_connects_to_adapter_instead_of_environment_proxy(
+    scheme: str, port: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(variable, "http://proxy.invalid:8080")
+    monkeypatch.setenv("no_proxy", "")
+    connect = AsyncMock(side_effect=OSError("offline route probe"))
+    monkeypatch.setattr(anyio, "connect_tcp", connect)
+
+    client = MusicSearchClient(napcat_url=f"{scheme}://onebot.invalid")
+    try:
+        await client.get_raw_message(1)
+        connect.assert_awaited_once()
+        assert connect.await_args.kwargs["remote_host"] == "onebot.invalid"
+        assert connect.await_args.kwargs["remote_port"] == port
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
