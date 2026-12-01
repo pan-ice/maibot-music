@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import asyncio
+import hashlib
 import os
 import time
 
@@ -79,15 +80,104 @@ async def test_bilibili_video_cache_accepts_only_complete_mp4(tmp_path: Path, co
 @pytest.mark.asyncio
 async def test_public_audio_redirect_must_remain_on_platform_cdn(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "cdn.douyinvod.com"
+        assert request.url.host == "cdn.bilivideo.com"
         return httpx.Response(302, headers={"location": "https://example.invalid/a.m4a"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
         cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
                                 max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
         with pytest.raises(AudioCacheError, match="公开 CDN"):
-            await cache.get_or_download("qishui", "123", "https://cdn.douyinvod.com/a.m4a")
+            await cache.get_or_download("bilibili", "BV1GJ411x7h7", "https://cdn.bilivideo.com/a.m4a")
         assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extension", "mime", "content"), [("mp3", "audio/mpeg", _MP3_DATA),
+                                                          ("m4a", "audio/mp4", _M4A_DATA)])
+async def test_kugou_media_is_downloaded_without_login_cookie(
+    tmp_path: Path, extension: str, mime: str, content: bytes,
+) -> None:
+    file_hash = hashlib.md5(content, usedforsecurity=False).hexdigest().upper()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "cookie" not in request.headers
+        assert request.headers["Referer"] == "https://www.kugou.com/"
+        return httpx.Response(200, headers={"content-type": mime}, content=content)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
+                                max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
+        path = await cache.get_or_download("kugou", f"{file_hash}:42", f"https://webfs.tx.kugou.com/song.{extension}")
+        assert path.name == f"kugou_{file_hash}_42.{extension}"
+        assert path.read_bytes() == content
+        await cache.release(path)
+        cache.expire_seconds = 0
+        os.utime(path, (0, 0))
+        await cache.cleanup()
+        assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["redirect", "partial", "http", "network", "wrong_file"])
+async def test_kugou_download_failure_leaves_no_cache_or_signed_url(tmp_path: Path, failure: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "webfs.tx.kugou.com"
+        if failure == "redirect":
+            return httpx.Response(302, headers={"location": "https://other.test/song.mp3"})
+        if failure == "partial":
+            return httpx.Response(206, headers={"content-range": "bytes 0-99/1000"}, content=_MP3_DATA)
+        if failure == "http":
+            return httpx.Response(403)
+        if failure == "wrong_file":
+            return httpx.Response(200, content=_MP3_DATA)
+        raise httpx.ReadError(str(request.url))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
+                                max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
+        with pytest.raises(AudioCacheError) as error:
+            await cache.get_or_download("kugou", f"{'B' * 32}:42", "https://webfs.tx.kugou.com/a.mp3?ticket=private-ticket")
+        assert "private-ticket" not in str(error.value)
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["unchanged", "denied", "preview", "corrupt_cache"])
+async def test_kugou_cache_reuse_requires_current_full_resource(tmp_path: Path, second: str) -> None:
+    file_hash = hashlib.md5(_MP3_DATA, usedforsecurity=False).hexdigest()
+    other_recording = _MP3_DATA[:-1] + b"\x01"
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 2:
+            if second == "denied":
+                return httpx.Response(403)
+            if second == "preview":
+                return httpx.Response(200, content=other_recording)
+            if second == "unchanged":
+                return httpx.Response(200, stream=httpx.AsyncByteStream(), headers={
+                    "etag": f'"{file_hash}"', "content-length": str(len(_MP3_DATA)),
+                })
+        return httpx.Response(200, content=_MP3_DATA, headers={"etag": f'"{file_hash}"'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        cache = MusicAudioCache(str(tmp_path), "/shared", max_size_bytes=1000, expire_seconds=60,
+                                max_file_size_bytes=1000, download_timeout_seconds=10, client=client)
+        options = ("kugou", f"{file_hash}:42", "https://sharefs.kugou.com/track.mp3")
+        path = await cache.get_or_download(*options)
+        await cache.release(path)
+        if second == "corrupt_cache":
+            path.write_bytes(other_recording)
+        if second in {"denied", "preview"}:
+            with pytest.raises(AudioCacheError, match="403" if second == "denied" else "试听"):
+                await cache.get_or_download(*options)
+        else:
+            assert await cache.get_or_download(*options) == path
+            await cache.release(path)
+        assert path.read_bytes() == _MP3_DATA
+        assert not list(tmp_path.glob("*.part")) and len(requests) == 2
 
 
 @pytest.mark.asyncio

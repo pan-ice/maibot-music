@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Set
 from urllib.parse import urljoin, urlparse
 
 import hashlib
@@ -14,10 +14,12 @@ import secrets
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import httpx
 
-from .music_models import MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
+from .album_access import netease_album_ownership, positive_price, qq_album_ownership
+from .kugou_playback import KugouAudio, KugouPlayback
+from .music_models import AlbumOwnership, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
 from .platforms import PUBLIC_PLATFORMS
 from .public_sources import PublicMusicSources
-from .url_parser import QQ_SONG_PAGE_TEMPLATE, public_song_page, qq_album_cover_url, split_http_url
+from .url_parser import QQ_SONG_PAGE_TEMPLATE, kugou_audio_format, public_song_page, qq_album_cover_url, split_http_url
 
 logger = logging.getLogger("maibot-music.api")
 
@@ -275,9 +277,8 @@ class MusicSearchClient:
         qq_cookie: QQ音乐登录 Cookie，形如 {"uin": "...", "qqmusic_key": "..."}。
         napcat_url: NapCat HTTP API 地址（用于获取消息原始 JSON 解析音乐卡片）。
         napcat_token: NapCat HTTP API 访问令牌。
-        qishui_search_url: 可选的汽水音乐自建搜索服务地址。
-        qishui_search_key: 汽水音乐自建搜索服务访问密钥。
         bilibili_sessdata: B 站取源时使用的 SESSDATA。
+        kugou_cookies: 仅供酷狗官方播放接口使用的具名 Cookie 值。
     """
 
     def __init__(
@@ -286,11 +287,12 @@ class MusicSearchClient:
         qq_cookie: dict[str, str] | None = None,
         napcat_url: str = "",
         napcat_token: str = "",
-        qishui_search_url: str = "",
-        qishui_search_key: str = "",
         *,
         bilibili_sessdata: str = "",
+        kugou_cookies: Dict[str, str] | None = None,
     ) -> None:
+        self._kugou_client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT, follow_redirects=False, trust_env=False)
+        self._kugou = KugouPlayback(self._kugou_client, kugou_cookies or {})
         self._netease_cookie = netease_cookie or {}
         self._qq_cookie = {key: value.strip() for key, value in (qq_cookie or {}).items()}
         self._napcat_url = napcat_url.strip().rstrip("/")
@@ -337,9 +339,7 @@ class MusicSearchClient:
             # 同上：QQ 音乐同样是国内站点，走代理会被判成海外 IP
             trust_env=False,
         )
-        self._public_sources = PublicMusicSources(
-            _REQUEST_TIMEOUT, qishui_search_url, qishui_search_key, bilibili_sessdata=bilibili_sessdata,
-        )
+        self._public_sources = PublicMusicSources(_REQUEST_TIMEOUT, bilibili_sessdata=bilibili_sessdata)
         # NapCat HTTP API 客户端（用于获取消息原始 JSON 解析音乐卡片）
         napcat_headers: dict[str, str] = {"Content-Type": "application/json"}
         if self._napcat_token:
@@ -357,6 +357,7 @@ class MusicSearchClient:
         for client in (
             self._netease_client,
             self._qq_client,
+            self._kugou_client,
             self._napcat_client,
         ):
             if client is None:
@@ -385,6 +386,17 @@ class MusicSearchClient:
         if platform in PUBLIC_PLATFORMS:
             return await self._public_sources.search(query, platform, limit)
         raise ValueError(f"不支持的音乐平台: {platform}")
+
+    async def get_album_ownership(self, platform: str, songs: List[SongInfo]) -> Dict[str, AlbumOwnership]:
+        """只返回有明确结论的账号专辑状态，状态未知或无需购买的歌曲不在其中。"""
+        if platform == "163" and self._netease_cookie.get("MUSIC_U"):
+            return await netease_album_ownership(self._netease_client, songs)
+        if platform == "qq" and self._qq_cookie.get("uin") and self._qq_cookie.get("qqmusic_key"):
+            return await qq_album_ownership(self._qq_client, songs, self._qq_cookie)
+        return {}
+
+    async def get_bilibili_denied_ids(self, songs: List[SongInfo]) -> Set[str]:
+        return await self._public_sources.bilibili_denied_ids(songs)
 
     async def search_netease(self, query: str, limit: int = 5) -> list[SongInfo]:
         """搜索网易云音乐。
@@ -487,7 +499,7 @@ class MusicSearchClient:
                 for artist in artists_data
                 if isinstance(artist, dict) and artist.get("name")
             )
-            album = str(album_data.get("name", ""))
+            album = str(album_data.get("name") or "")
             if song_id and name:
                 results.append(
                     SongInfo(
@@ -497,6 +509,7 @@ class MusicSearchClient:
                         album=album,
                         platform="163",
                         artist_names=artist_names,
+                        album_id=str(album_data.get("id") or ""),
                     )
                 )
         return results
@@ -645,8 +658,12 @@ class MusicSearchClient:
                 for singer in singers
                 if isinstance(singer, dict) and singer.get("name")
             )
-            album = str(album_data.get("name", "") or song.get("albumname", ""))
-            album_mid = str(album_data.get("mid", "") or "")
+            album = str(album_data.get("name") or song.get("albumname") or "")
+            album_mid = str(album_data.get("mid") or song.get("albummid") or "")
+            pay = song.get("pay")
+            priced_album = isinstance(pay, dict) and (
+                positive_price(pay.get("price_album")) or positive_price(pay.get("payalbumprice"))
+            )
             media_mid = str(
                 file_data.get("media_mid", "")
                 or song.get("strMediaMid", "")
@@ -663,6 +680,8 @@ class MusicSearchClient:
                         media_id=media_mid,
                         album_mid=album_mid,
                         artist_names=artist_names,
+                        album_id=str(album_data.get("id") or song.get("albumid") or ""),
+                        priced_album=priced_album,
                     )
                 )
         return results
@@ -797,9 +816,16 @@ class MusicSearchClient:
             return await self._get_qq_song_url(song_id, media_id, mp3_only=mp3_only)
         if platform == "163":
             return await self._get_netease_song_url(song_id, mp3_only=mp3_only)
+        if platform == "kugou":
+            url = (await self.get_kugou_audio(song_id)).url
+            return url if not mp3_only or kugou_audio_format(url) == "mp3" else None
         if platform in PUBLIC_PLATFORMS and not mp3_only:
             return await self._public_sources.audio_url(platform, song_id)
         raise ValueError(f"不支持的平台或音频格式: {platform}")
+
+    async def get_kugou_audio(self, song_id: str) -> KugouAudio:
+        """返回获准下载的音源及用来校验整曲文件的曲目标识。"""
+        return await self._kugou.resolve(song_id)
 
     async def get_bilibili_video_url(self, song_id: str) -> str | None:
         """获取 B 站公开投稿或指定分 P 的 MP4 地址。"""

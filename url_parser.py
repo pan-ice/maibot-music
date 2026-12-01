@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Literal, Tuple
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 import re
@@ -11,20 +11,18 @@ import re
 _PAGE_HOSTS = {
     "163": frozenset({"music.163.com", "y.music.163.com"}),
     "qq": frozenset({"y.qq.com", "i.y.qq.com"}),
-    "qishui": frozenset({"qishui.com", "www.qishui.com", "music.douyin.com", "qishui.douyin.com"}),
     "bilibili": frozenset({"bilibili.com", "www.bilibili.com", "m.bilibili.com"}),
     "kugou": frozenset({"kugou.com", "www.kugou.com", "m.kugou.com"}),
 }
 _SHORT_HOSTS = {
     "163": frozenset({"163cn.tv"}),
     "qq": frozenset({"c6.y.qq.com"}),
-    "qishui": frozenset({"qishui.douyin.com", "qishui.com", "www.qishui.com"}),
     "bilibili": frozenset({"b23.tv", "bili2233.cn"}),
     "kugou": frozenset({"t1.kugou.com", "t3.kugou.com", "t5.kugou.com"}),
 }
 _MEDIA_DOMAINS = {
     "bilibili": ("bilivideo.com", "bilivideo.cn"),
-    "qishui": ("douyinvod.com", "qishui.com"),
+    "kugou": ("kugou.com",),
 }
 _BILI_VIDEO = r"(?:BV[A-Za-z0-9]{10}|av[0-9]+)"
 _KUGOU_HASH = r"[A-Fa-f0-9]{32}"
@@ -67,6 +65,15 @@ def is_public_media_url(url: str, platform: str) -> bool:
     return any(parts.hostname == domain or parts.hostname.endswith(f".{domain}") for domain in _MEDIA_DOMAINS[platform])
 
 
+def kugou_audio_format(url: str) -> Literal["mp3", "m4a"] | None:
+    if not is_public_media_url(url, "kugou"):
+        return None
+    path = urlsplit(url).path.lower()
+    if path.endswith(".mp3"):
+        return "mp3"
+    return "m4a" if path.endswith(".m4a") else None
+
+
 def parse_music_url(url: str) -> Tuple[str, str] | None:
     """提取平台和歌曲 ID；短链返回以 ``_short`` 结尾的平台标识。"""
     parts = split_http_url(url)
@@ -87,13 +94,6 @@ def parse_music_url(url: str) -> Tuple[str, str] | None:
         song_mid = query.get("songmid", [""])[0]
         if path == "/v8/playsong.html" and re.fullmatch(r"[A-Za-z0-9]+", song_mid):
             return "qq", song_mid
-    elif host in _PAGE_HOSTS["qishui"]:
-        track = re.fullmatch(r"/track/([0-9]+)", path)
-        if track:
-            return "qishui", track.group(1)
-        track_id = query.get("track_id", [""])[0]
-        if path in {"/share/track", "/qishui/share/track"} and re.fullmatch(r"[0-9]+", track_id):
-            return "qishui", track_id
     elif host in _PAGE_HOSTS["bilibili"]:
         video = re.fullmatch(rf"/video/({_BILI_VIDEO})", path)
         page = query.get("p", ["1"])[0]
@@ -118,8 +118,6 @@ def parse_music_url(url: str) -> Tuple[str, str] | None:
         share = parse_qs(parts.query.replace("+", "%2B")).get("__", [""])[0]
         if re.fullmatch(r"[A-Za-z0-9+/=_-]+", share):
             return "qq_short", share
-    if host in _SHORT_HOSTS["qishui"] and re.fullmatch(r"/s/[A-Za-z0-9]+", path):
-        return "qishui_short", path.rsplit("/", 1)[1]
     for platform in ("bilibili", "kugou"):
         if host in _SHORT_HOSTS[platform] and re.fullmatch(r"/[A-Za-z0-9_-]+", path):
             return f"{platform}_short", path[1:]
@@ -132,8 +130,6 @@ def public_song_page(platform: str, song_id: str) -> str | None:
         return f"https://music.163.com/song?id={song_id}"
     if platform == "qq" and re.fullmatch(r"[A-Za-z0-9]+", song_id):
         return QQ_SONG_PAGE_TEMPLATE.format(song_id=song_id)
-    if platform == "qishui" and re.fullmatch(r"[0-9]+", song_id):
-        return f"https://www.qishui.com/share/track?track_id={song_id}"
     if platform == "bilibili":
         video_id, _, page = song_id.partition(":")
         if re.fullmatch(_BILI_VIDEO, video_id) and (not page or re.fullmatch(r"[1-9][0-9]{0,4}", page)):

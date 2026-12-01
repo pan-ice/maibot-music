@@ -7,7 +7,6 @@ import re
 _PLATFORM_NAMES = {
     "163": ("网易云音乐", "网易云", "网易", "netease", "wy", "wyy", "ncm"),
     "qq": ("QQ音乐", "qqmusic"),
-    "qishui": ("汽水音乐", "汽水", "汽", "qs", "soda"),
     "bilibili": ("B站", "哔哩哔哩", "哔哩", "哔站", "bili", "b"),
     "kugou": ("酷狗音乐", "酷狗", "酷", "kg"),
 }
@@ -19,8 +18,8 @@ _ALIASES = {
     for alias in (platform, *names)
 }
 PLATFORM_COMMAND_PATTERN = "(?i:" + "|".join(map(re.escape, sorted(_ALIASES, key=len, reverse=True))) + ")"
-PUBLIC_PLATFORMS = frozenset({"qishui", "bilibili", "kugou"})
-M4A_PLATFORMS = frozenset({"qishui", "bilibili"})
+PUBLIC_PLATFORMS = frozenset({"bilibili", "kugou"})
+M4A_PLATFORMS = frozenset({"bilibili"})
 
 
 def normalize_platform(value: str) -> str | None:

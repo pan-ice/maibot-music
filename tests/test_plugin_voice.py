@@ -33,6 +33,7 @@ error_log_module = _load_module("error_log", "error_log.py")
 music_api = _load_module("music_api", "music_api.py")
 _load_module("url_parser", "url_parser.py")
 plugin_module = _load_module("plugin", "plugin.py")
+MusicConfig = plugin_module.MusicConfig
 MusicPlugin = plugin_module.MusicPlugin
 PluginErrorLog = error_log_module.PluginErrorLog
 MusicAPIResponseError = music_api.MusicAPIResponseError
@@ -75,7 +76,7 @@ async def test_search_protocol_error_logs_reason_without_traceback() -> None:
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(platform_priority=["163"], search_limit=5),
+        music=MusicConfig(platform_priority=["163"], search_limit=5),
     )
     logger = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._ctx = types.SimpleNamespace(
@@ -115,7 +116,7 @@ async def test_unexpected_search_error_keeps_traceback_logging() -> None:
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(platform_priority=["163"], search_limit=5),
+        music=MusicConfig(platform_priority=["163"], search_limit=5),
     )
     logger = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._ctx = types.SimpleNamespace(
@@ -145,7 +146,7 @@ async def test_tool_search_protocol_errors_log_reasons_without_traceback() -> No
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(platform_priority=["163", "qq"], search_limit=5),
+        music=MusicConfig(platform_priority=["163", "qq"], search_limit=5),
     )
     logger = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._ctx = types.SimpleNamespace(logger=logger)
@@ -178,7 +179,7 @@ async def test_music_card_search_protocol_error_logs_reason_without_traceback() 
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
-        music=types.SimpleNamespace(
+        music=MusicConfig(
             auto_parse_card=True,
             auto_parse_url=False,
             platform_priority=["163"],

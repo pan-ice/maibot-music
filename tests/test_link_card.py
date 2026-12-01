@@ -29,7 +29,6 @@ def _link_card_plugin() -> MusicPlugin:
 @pytest.mark.parametrize(("platform", "song_id", "jump_url", "private"), [
     ("qq", "QQ123", "https://y.qq.com/n/ryqq/songDetail/QQ123", False),
     ("163", "123", "https://music.163.com/song?id=123", True),
-    ("qishui", "123", "https://www.qishui.com/share/track?track_id=123", False),
     ("bilibili", "BV1GJ411x7h7:2", "https://www.bilibili.com/video/BV1GJ411x7h7/?p=2", True),
     ("kugou", "mixsong:track1", "https://www.kugou.com/mixsong/track1.html", False),
 ])

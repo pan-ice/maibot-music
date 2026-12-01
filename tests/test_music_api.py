@@ -8,8 +8,10 @@ import logging
 from maibot_music_test_target import music_api as _MODULE
 import pytest
 
+AlbumOwnership = _MODULE.AlbumOwnership
 MusicAPIResponseError = _MODULE.MusicAPIResponseError
 MusicSearchClient = _MODULE.MusicSearchClient
+SongInfo = _MODULE.SongInfo
 
 
 class FakeResponse:
@@ -32,7 +34,8 @@ class InvalidJsonResponse(FakeResponse):
 def make_client() -> MusicSearchClient:
     client = object.__new__(MusicSearchClient)
     client._netease_client = SimpleNamespace(get=AsyncMock())
-    client._qq_client = SimpleNamespace(post=AsyncMock())
+    client._qq_client = SimpleNamespace(get=AsyncMock(), post=AsyncMock())
+    client._netease_cookie = {}
     client._qq_cookie = {
         "uin": "1234567890",
         "qqmusic_key": "configured-key",
@@ -86,7 +89,8 @@ async def test_search_qq_requires_complete_login_credentials(
 
 
 @pytest.mark.asyncio
-async def test_search_netease_parses_valid_response() -> None:
+@pytest.mark.parametrize("album_name", ["测试专辑", None])
+async def test_search_netease_parses_valid_response(album_name: str | None) -> None:
     client = make_client()
     client._netease_client.get.return_value = FakeResponse(
         {
@@ -97,7 +101,7 @@ async def test_search_netease_parses_valid_response() -> None:
                         "id": 123,
                         "name": "测试歌曲",
                         "artists": [{"name": "Artist, Jr."}, {"name": "测试歌手"}],
-                        "album": {"name": "测试专辑"},
+                        "album": {"id": 456, "name": album_name},
                     }
                 ]
             },
@@ -109,11 +113,101 @@ async def test_search_netease_parses_valid_response() -> None:
     assert len(results) == 1
     assert results[0].song_id == "123"
     assert results[0].artists == "Artist, Jr., 测试歌手"
+    assert results[0].album == (album_name or "")
+    assert results[0].album_id == "456"
     assert results[0].artist_names == ("Artist, Jr.", "测试歌手")
     client._netease_client.get.assert_awaited_once_with(
         "https://music.163.com/api/search/get/web",
         params={"s": "测试", "type": "1", "limit": "3", "offset": "0"},
     )
+
+
+@pytest.mark.asyncio
+async def test_netease_album_ownership_uses_login_and_deduplicates_albums() -> None:
+    client = make_client()
+    client._netease_cookie = {"MUSIC_U": "test-login"}
+    paid = {"albumfee": 4, "price": 20}
+
+    def detail(album_id: str, *, visitor_id: int, has_album: bool, product: dict[str, object]) -> FakeResponse:
+        return FakeResponse({
+            "code": 200, "album": {"albumId": int(album_id)}, "visitorId": visitor_id,
+            "hasAlbum": has_album, "product": product,
+        })
+
+    responses = {
+        "1": detail("1", visitor_id=123, has_album=True, product=paid),
+        "2": detail("2", visitor_id=123, has_album=False, product=paid),
+        "3": detail("3", visitor_id=0, has_album=False, product=paid),
+        "4": detail("4", visitor_id=123, has_album=False, product={**paid, "isFree": True}),
+        "5": FakeResponse({"code": 404, "message": "无专辑商品"}),
+    }
+
+    async def get_detail(url: str, *, params: dict[str, str], follow_redirects: bool) -> FakeResponse:
+        assert url == "https://music.163.com/api/vipmall/albumproduct/detail"
+        assert not follow_redirects
+        return responses[params["id"]]
+
+    client._netease_client.get.side_effect = get_detail
+    songs = [SongInfo(f"song-{album}", "歌曲", "歌手", "专辑", "163", album_id=album) for album in responses]
+    songs.append(SongInfo("same-album", "同专辑另一首", "歌手", "专辑", "163", album_id="1"))
+
+    assert await client.get_album_ownership("163", songs) == {
+        "song-1": AlbumOwnership.OWNED, "same-album": AlbumOwnership.OWNED, "song-2": AlbumOwnership.UNOWNED,
+    }
+    assert client._netease_client.get.await_count == len(responses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in", [True, False])
+async def test_qq_album_ownership_never_uses_anonymous_buy_zero_to_hide_tracks(signed_in: bool) -> None:
+    client = make_client()
+    songs = [
+        SongInfo("owned", "歌曲", "歌手", "专辑", "qq", album_mid="ownedMid"),
+        SongInfo("unowned", "歌曲", "歌手", "专辑", "qq", album_id="42"),
+        SongInfo("same", "另一首", "歌手", "专辑", "qq", album_id="42", priced_album=True),
+        SongInfo("regular", "歌曲", "歌手", "专辑", "qq", album_mid="regularMid"),
+        SongInfo("paid", "歌曲", "歌手", "专辑", "qq", album_mid="paidMid"),
+    ]
+    client._qq_client.post.return_value = FakeResponse({
+        "code": 0,
+        "req_0": {"code": 0, "data": {"buy": 1, "price": 0}},
+        "req_1": {"code": 0, "data": {"buy": 0, "price": 0}},
+        "req_2": {"code": 0, "data": {"buy": 0, "price": 0}},
+        "req_3": {"code": 0, "data": {"buy": 0, "price": 2000}},
+    })
+    order_status = {"code": 0, "data": {"albumlist": [], "total": 0}} if signed_in else {"code": 1000}
+    client._qq_client.get.return_value = FakeResponse(order_status)
+
+    states = await client.get_album_ownership("qq", songs)
+
+    assert states == ({
+        "owned": AlbumOwnership.OWNED, "unowned": AlbumOwnership.UNOWNED,
+        "same": AlbumOwnership.UNOWNED, "paid": AlbumOwnership.UNOWNED,
+    } if signed_in else {"owned": AlbumOwnership.OWNED})
+    client._qq_client.post.assert_awaited_once()
+    sent = client._qq_client.post.await_args.kwargs["json"]
+    assert sent["req_0"] == {
+        "module": "mall.MusicMallSvr", "method": "QueryAlbumDetail", "param": {"albumid": 0, "albummid": "ownedMid"},
+    }
+    assert sent["req_1"]["param"] == {"albumid": 42, "albummid": ""}
+    assert "req_4" not in sent
+    client._qq_client.get.assert_awaited_once()
+    assert client._qq_client.get.await_args.args[0] == "https://c.y.qq.com/shop/fcgi-bin/fcg_get_order"
+    assert client._qq_client.get.await_args.kwargs["params"]["type"] == 1
+
+
+@pytest.mark.asyncio
+async def test_album_ownership_is_not_assumed_without_credentials_or_for_other_platforms() -> None:
+    client = make_client()
+    client._qq_cookie = {}
+
+    for platform in ("163", "qq", "bilibili", "kugou"):
+        song = SongInfo("song", "歌曲", "歌手", "专辑", platform, album_id="42", priced_album=True)
+        assert await client.get_album_ownership(platform, [song]) == {}
+
+    client._netease_client.get.assert_not_awaited()
+    client._qq_client.post.assert_not_awaited()
+    client._qq_client.get.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -372,7 +466,14 @@ async def test_search_netease_network_error_preserves_reason() -> None:
 
 
 @pytest.mark.asyncio
-async def test_search_qq_extracts_media_mid() -> None:
+@pytest.mark.parametrize(("album_name", "legacy_album_name", "expected_album"), [
+    ("测试专辑", None, "测试专辑"),
+    (None, "测试旧字段", "测试旧字段"),
+    (None, None, ""),
+])
+async def test_search_qq_extracts_media_mid(
+    album_name: str | None, legacy_album_name: str | None, expected_album: str,
+) -> None:
     client = make_client()
     client._qq_client.post.return_value = FakeResponse(
         {
@@ -387,7 +488,9 @@ async def test_search_qq_extracts_media_mid() -> None:
                                     "mid": "song-mid",
                                     "name": "测试歌曲",
                                     "singer": [{"name": "测试歌手"}],
-                                    "album": {"name": "测试专辑"},
+                                    "album": {"id": 789, "name": album_name},
+                                    "albumname": legacy_album_name,
+                                    "pay": {"price_album": 2500},
                                     "file": {"media_mid": "media-mid"},
                                 }
                             ]
@@ -403,6 +506,9 @@ async def test_search_qq_extracts_media_mid() -> None:
     assert len(results) == 1
     assert results[0].song_id == "song-mid"
     assert results[0].media_id == "media-mid"
+    assert results[0].album == expected_album
+    assert results[0].album_id == "789"
+    assert results[0].priced_album
     assert results[0].artist_names == ("测试歌手",)
     client._qq_client.post.assert_awaited_once()
     req_data = client._qq_client.post.await_args.kwargs["json"]

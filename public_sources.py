@@ -1,13 +1,14 @@
-"""汽水音乐、B 站和酷狗的搜索、播放地址与分享短链。"""
+"""B 站和酷狗的搜索、播放地址与各平台的分享短链。"""
 
 from __future__ import annotations
 
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Literal, Tuple
-from urllib.parse import quote, urljoin, urlsplit
+from typing import Any, Dict, List, Literal, Set, Tuple
+from urllib.parse import urljoin, urlsplit
 
-import json
+import asyncio
+import logging
 import re
 
 import httpx
@@ -15,15 +16,17 @@ import httpx
 from .music_models import BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
 from .url_parser import is_platform_page, is_public_media_url, parse_music_url, public_song_page
 
+logger = logging.getLogger("maibot-music.api.public")
+
 PUBLIC_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
 _BILI_REFERER = "https://www.bilibili.com/"
 _BILI_API = "https://api.bilibili.com"
+_BILI_ACCESS_CONCURRENCY = 5
 _KUGOU_REFERER = "https://www.kugou.com/"
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _MAX_SHORT_PAGE_BYTES = 512 * 1024
 _META_REDIRECT = re.compile(r'<meta\s+http-equiv=["\']refresh["\']\s+content=["\']?\d+;\s*url=([^"\'>\s]+)', re.I)
 _SCRIPT_REDIRECT = re.compile(r'window\.location(?:\.href)?\s*=\s*["\']([^"\']+)["\']')
-_QISHUI_PAGE_DATA = re.compile(r"(?:window\.)?_ROUTER_DATA\s*=\s*(?=\{)")
 _SEARCH_HIGHLIGHT = re.compile(r"</?em(?:\s+[^>]*?)?>", re.I)
 
 
@@ -78,8 +81,6 @@ class PublicMusicSources:
     def __init__(
         self,
         timeout: float,
-        qishui_search_url: str = "",
-        qishui_search_key: str = "",
         *,
         bilibili_sessdata: str = "",
     ) -> None:
@@ -98,8 +99,6 @@ class PublicMusicSources:
                 follow_redirects=False,
                 trust_env=False,
             )
-        self._qishui_search_url = qishui_search_url.strip().rstrip("/")
-        self._qishui_search_key = qishui_search_key.strip()
 
     async def close(self) -> None:
         try:
@@ -141,7 +140,6 @@ class PublicMusicSources:
         search = {
             "bilibili": self._search_bilibili,
             "kugou": self._search_kugou,
-            "qishui": self._search_qishui,
         }[platform]
         return await search(query, limit)
 
@@ -170,80 +168,23 @@ class PublicMusicSources:
         songs: Dict[str, SongInfo] = {}
         for entry in rows:
             row = _as_dict(entry)
-            song_id = f"{_text(row.get('FileHash')).upper()}:{row.get('AlbumID') or '0'}"
+            album_id = str(row.get("AlbumID") or "0")
+            song_id = f"{_text(row.get('FileHash')).upper()}:{album_id}"
             name = _SEARCH_HIGHLIGHT.sub("", _text(row.get("SongName")))
             if not name or public_song_page("kugou", song_id) is None:
                 continue
             songs.setdefault(song_id, SongInfo(
                 song_id, unescape(name), _text(row.get("SingerName")), _text(row.get("AlbumName")), "kugou",
-            ))
-        return list(songs.values())[:limit]
-
-    async def _search_qishui(self, query: str, limit: int) -> List[SongInfo]:
-        try:
-            base = urlsplit(self._qishui_search_url)
-            valid = (
-                base.scheme in {"http", "https"} and base.hostname and base.username is None
-                and not base.query and not base.fragment
-            )
-        except ValueError:
-            valid = False
-        if not valid:
-            raise MusicPlatformUnavailable(
-                "汽水关键词搜索需要配置 [qishui].search_api_url；也可以直接提交汽水单曲链接。"
-            )
-
-        operation = "汽水搜索服务"
-        headers = {"X-Server-Key": self._qishui_search_key} if self._qishui_search_key else None
-        data = self._json(await self._get(
-            f"{self._qishui_search_url}/search/qs/{quote(query, safe='')}", operation,
-            params={"limit": min(limit, 100)}, headers=headers,
-        ), operation)
-        rows = _as_dict(data.get("data")).get("list")
-        if data.get("code") != 0 or not isinstance(rows, list):
-            raise MusicAPIResponseError(f"{operation}返回异常: code={data.get('code')!r}")
-
-        songs: Dict[str, SongInfo] = {}
-        for entry in rows:
-            row = _as_dict(entry)
-            song_id = str(row.get("songmid", ""))
-            name = _text(row.get("name"))
-            if not name or public_song_page("qishui", song_id) is None:
-                continue
-            songs.setdefault(song_id, SongInfo(
-                song_id, name, _text(row.get("singer")), _text(row.get("albumName")), "qishui",
+                album_id=album_id if album_id != "0" else "",
             ))
         return list(songs.values())[:limit]
 
     async def audio_url(self, platform: str, song_id: str) -> str | None:
         if public_song_page(platform, song_id) is None:
             raise ValueError("歌曲 ID 格式无效")
-        if platform == "qishui":
-            return await self._qishui_audio_url(song_id)
         if platform == "bilibili":
             return await self._bilibili_audio_url(song_id)
         raise MusicPlatformUnavailable("当前平台仅支持发送原站链接")
-
-    async def _qishui_audio_url(self, song_id: str) -> str | None:
-        response = await self._get(
-            "https://www.qishui.com/share/track", "汽水分享页", params={"track_id": song_id},
-        )
-        match = _QISHUI_PAGE_DATA.search(response.text)
-        if match is None:
-            raise MusicAPIResponseError("汽水分享页没有返回曲目数据")
-        try:
-            data, _ = json.JSONDecoder().raw_decode(response.text, match.end())
-        except ValueError as exc:
-            raise MusicAPIResponseError("汽水分享页的曲目数据格式不正确") from exc
-        loaders = _as_dict(_as_dict(data).get("loaderData"))
-        track = _as_dict(loaders.get("track_page"))
-        option = _as_dict(track.get("audioWithLyricsOption"))
-        if str(track.get("track_id")) != song_id or option.get("status_code") != 0:
-            return None
-        if option.get("encrypt") is not False:
-            return None
-        audio_url = _text(option.get("url"))
-        return audio_url if is_public_media_url(audio_url, "qishui") else None
 
     async def _bilibili_data(
         self, path: str, operation: str, params: Dict[str, int | str],
@@ -264,9 +205,43 @@ class PublicMusicSources:
             raise MusicAPIResponseError(f"{operation}请求失败: code={code}")
         return _as_dict(payload.get("data"))
 
+    @staticmethod
+    def _bilibili_video_key(video_id: str) -> Dict[str, str]:
+        return {"bvid": video_id} if video_id.startswith("BV") else {"aid": video_id[2:]}
+
+    async def bilibili_denied_ids(self, songs: List[SongInfo]) -> Set[str]:
+        """只筛掉已知没有充电专属观看权限的投稿，不把查询失败判作无权。"""
+        video_ids = list(dict.fromkeys(song.song_id.partition(":")[0] for song in songs))
+        semaphore = asyncio.Semaphore(_BILI_ACCESS_CONCURRENCY)
+
+        async def is_denied(video_id: str) -> bool:
+            async with semaphore:
+                try:
+                    video = await self._bilibili_data(
+                        "/x/web-interface/view", "B站投稿信息", self._bilibili_video_key(video_id),
+                    )
+                except MusicAPIResponseError as exc:
+                    logger.warning("B 站投稿权限无法确认: video_id=%s error=%s", video_id, exc)
+                    return False
+            return video.get("is_upower_exclusive") is True and (
+                self._bilibili_client is None or video.get("is_upower_play") is False
+            )
+
+        checks = await asyncio.gather(*(is_denied(video_id) for video_id in video_ids))
+        denied = {video_id for video_id, blocked in zip(video_ids, checks, strict=True) if blocked}
+        if denied and self._bilibili_client is not None:
+            try:
+                session = await self._bilibili_data("/x/web-interface/nav", "B站登录状态", {})
+            except MusicAPIResponseError as exc:
+                logger.warning("B 站登录状态无法确认: %s", exc)
+                return set()
+            if session.get("isLogin") is not True:
+                return set()
+        return {song.song_id for song in songs if song.song_id.partition(":")[0] in denied}
+
     async def _bilibili_play_data(self, song_id: str, media_type: Literal["audio", "video"]) -> Dict[str, Any] | None:
         video_id, _, page_number = song_id.partition(":")
-        video_key = {"bvid": video_id} if video_id.startswith("BV") else {"aid": video_id[2:]}
+        video_key = self._bilibili_video_key(video_id)
         video = await self._bilibili_data("/x/web-interface/view", "B站投稿信息", video_key)
         exclusive = video.get("is_upower_exclusive")
         rights = _as_dict(video.get("rights"))

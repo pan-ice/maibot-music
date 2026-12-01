@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import FrozenSet, Mapping, Tuple
 from unicodedata import normalize
 
@@ -31,8 +32,17 @@ class MusicPlatformUnavailable(MusicAPIResponseError):
     """当前未配置所请求的平台能力。"""
 
 
-class BilibiliAccessError(MusicPlatformUnavailable):
+class MusicPlaybackError(MusicPlatformUnavailable):
+    """平台未提供可发送的完整音频或视频。"""
+
+
+class BilibiliAccessError(MusicPlaybackError):
     """当前 B 站登录态未获得完整投稿的播放授权。"""
+
+
+class AlbumOwnership(Enum):
+    OWNED = "owned"
+    UNOWNED = "unowned"
 
 
 @dataclass
@@ -47,6 +57,8 @@ class SongInfo:
     media_id: str = ""  # QQ音乐的 strMediaMid（用于构造播放URL的filename）
     album_mid: str = ""  # QQ音乐的专辑 mid（用于构造封面URL的filename）
     artist_names: Tuple[str, ...] = ()
+    album_id: str = ""
+    priced_album: bool = False
 
     def artist_keys(self, aliases: Mapping[str, str]) -> FrozenSet[str]:
         """优先使用平台的逐人署名，避免把艺名里的逗号当作分隔符。"""

@@ -6,16 +6,14 @@ from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Dict, Literal, Tuple
 from unittest.mock import AsyncMock, Mock, patch
 
-import json
-
-from maibot_music_test_target.music_models import BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
-from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
-from maibot_music_test_target.public_sources import PublicMusicSources
-from maibot_music_test_target.url_parser import parse_music_url, public_song_page
 import httpx
 import pytest
 
-_TRACK_ID = "7682359221421754420"
+from maibot_music_test_target.music_models import BilibiliAccessError, MusicAPIResponseError, SongInfo
+from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
+from maibot_music_test_target.public_sources import PublicMusicSources
+from maibot_music_test_target.url_parser import parse_music_url, public_song_page
+
 _BVID = "BV1GJ411x7h7"
 _BILI_MP4_URL = "https://cdn.bilivideo.com/video.mp4"
 _BILI_AUDIO_URL = "https://cdn.bilivideo.com/audio.m4s"
@@ -27,15 +25,13 @@ _KUGOU_HASH = "A9916DF27CCC9B13CC8E90C97A3DCECC"
 async def _sources(
     handler: Callable[[httpx.Request], httpx.Response],
     *,
-    qishui_url: str = "",
-    qishui_key: str = "",
     bilibili_sessdata: str = "",
 ) -> AsyncIterator[PublicMusicSources]:
     client_class = httpx.AsyncClient
     with patch.object(httpx, "AsyncClient", side_effect=lambda **kwargs: client_class(
         transport=httpx.MockTransport(handler), **kwargs,
     )):
-        sources = PublicMusicSources(3, qishui_url, qishui_key, bilibili_sessdata=bilibili_sessdata)
+        sources = PublicMusicSources(3, bilibili_sessdata=bilibili_sessdata)
     try:
         yield sources
     finally:
@@ -45,18 +41,16 @@ async def _sources(
 @pytest.mark.parametrize(("url", "expected"), [
     ("https://music.163.com/#/song?id=123", ("163", "123")),
     ("https://i.y.qq.com/v8/playsong.html?from=share&songmid=01abc", ("qq", "01abc")),
-    (f"https://music.douyin.com/qishui/share/track?track_id={_TRACK_ID}", ("qishui", _TRACK_ID)),
-    (f"https://www.qishui.com/track/{_TRACK_ID}", ("qishui", _TRACK_ID)),
     (f"www.bilibili.com/video/{_BVID}/?p=2", ("bilibili", f"{_BVID}:2")),
     ("https://m.bilibili.com/video/av1234", ("bilibili", "av1234")),
     (f"https://m.kugou.com/share/song.html?hash={_KUGOU_HASH}&albumid=1", ("kugou", f"{_KUGOU_HASH}:1")),
     ("https://www.kugou.com/song/cpzxud0.html", ("kugou", "slug:cpzxud0")),
     ("https://b23.tv/TQnzTG", ("bilibili_short", "TQnzTG")),
-    ("https://qishui.douyin.com/s/abc/", ("qishui_short", "abc")),
     ("https://t1.kugou.com/abc", ("kugou_short", "abc")),
     ("https://example.invalid/path/music.163.com/song?id=1", None),
     ("https://example.invalid/?target=https://b23.tv/Abcd", None),
-    ("https://www.qishui.com/share/playlist?playlist_id=123", None),
+    ("https://www.qishui.com/share/track?track_id=123", None),
+    ("https://qishui.douyin.com/s/abc/", None),
 ])
 def test_parse_music_url(url: str, expected: Tuple[str, str] | None) -> None:
     assert parse_music_url(url) == expected
@@ -100,6 +94,7 @@ async def test_kugou_search_builds_playable_site_identity() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "songsearch.kugou.com"
         assert request.url.params["keyword"] == "歌曲"
+        assert "cookie" not in request.headers
         return httpx.Response(200, json={"status": 1, "data": {"lists": [
             {"FileHash": _KUGOU_HASH.lower(), "AlbumID": 42, "SongName": "<em>歌曲</em>", "SingerName": "歌手"},
         ]}})
@@ -107,25 +102,43 @@ async def test_kugou_search_builds_playable_site_identity() -> None:
     async with _sources(handler) as sources:
         song, = await sources.search("歌曲", "kugou", 2)
     assert song.name == "歌曲"
+    assert song.album_id == "42"
     assert public_song_page(song.platform, song.song_id) == f"https://www.kugou.com/song/#hash={_KUGOU_HASH}&album_id=42"
 
 
 @pytest.mark.asyncio
-async def test_qishui_search_uses_only_configured_service() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "music-gateway.test"
-        assert request.url.path == "/search/qs/中文歌曲"
-        assert request.headers["X-Server-Key"] == "test-key"
-        return httpx.Response(200, json={"code": 0, "data": {"list": [
-            {"songmid": _TRACK_ID, "name": "中文歌曲", "singer": "歌手", "albumName": "专辑"},
-        ]}})
+@pytest.mark.parametrize(("sessdata", "signed_in"), [("", False), (_BILI_SESSDATA, False), (_BILI_SESSDATA, True)])
+async def test_bilibili_search_preflight_distinguishes_denied_from_unknown(sessdata: str, signed_in: bool) -> None:
+    viewed = []
+    nav_checks = []
 
-    async with _sources(handler, qishui_url="https://music-gateway.test", qishui_key="test-key") as sources:
-        expected = SongInfo(_TRACK_ID, "中文歌曲", "歌手", "专辑", "qishui")
-        assert await sources.search("中文歌曲", "qishui", 5) == [expected]
-    async with _sources(handler) as sources:
-        with pytest.raises(MusicPlatformUnavailable, match="search_api_url"):
-            await sources.search("中文歌曲", "qishui", 5)
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.bilibili.com"
+        assert request.headers.get("cookie", "") == (f"SESSDATA={sessdata}" if sessdata else "")
+        if request.url.path == "/x/web-interface/nav":
+            nav_checks.append(request)
+            return httpx.Response(200, json={"code": 0, "data": {"isLogin": signed_in}})
+        assert request.url.path == "/x/web-interface/view"
+        video_id = request.url.params.get("bvid") or request.url.params["aid"]
+        viewed.append(video_id)
+        if video_id == "103":
+            return httpx.Response(200, json={"code": -403})
+        metadata = {
+            _BVID: {"is_upower_exclusive": True, "is_upower_play": False},
+            "101": {"is_upower_exclusive": True, "is_upower_play": True} if sessdata else {},
+            "102": {"is_upower_exclusive": False, "is_upower_play": False},
+            "104": {"is_upower_exclusive": True} if sessdata else {},
+        }
+        return httpx.Response(200, json={"code": 0, "data": metadata[video_id]})
+
+    video_ids = [_BVID, f"{_BVID}:2", "av101", "av102", "av103", "av104"]
+    songs = [SongInfo(video_id, "投稿", "", "", "bilibili") for video_id in video_ids]
+    async with _sources(handler, bilibili_sessdata=sessdata) as sources:
+        denied = await sources.bilibili_denied_ids(songs)
+
+    assert denied == ({_BVID, f"{_BVID}:2"} if signed_in or not sessdata else set())
+    assert sorted(viewed) == ["101", "102", "103", "104", _BVID]
+    assert len(nav_checks) == int(bool(sessdata))
 
 
 @pytest.mark.asyncio
@@ -238,15 +251,15 @@ async def test_bilibili_cookie_is_not_forwarded_on_redirects_or_sent_to_public_c
             return httpx.Response(200, text='<div class="search-empty"></div>')
         if request.url.host == "b23.tv":
             return httpx.Response(302, headers={"Location": f"https://www.bilibili.com/video/{_BVID}/"})
-        assert request.url.host == "music-gateway.test"
-        return httpx.Response(200, json={"code": 0, "data": {"list": []}})
+        assert request.url.host == "songsearch.kugou.com"
+        return httpx.Response(200, json={"status": 1, "data": {"lists": []}})
 
-    async with _sources(handler, bilibili_sessdata=_BILI_SESSDATA, qishui_url="https://music-gateway.test") as sources:
+    async with _sources(handler, bilibili_sessdata=_BILI_SESSDATA) as sources:
         with pytest.raises(MusicAPIResponseError, match="HTTP 302"):
             await sources.bilibili_video_url(_BVID)
         assert await sources.search("测试", "bilibili", 5) == []
         assert await sources.resolve_short_url("https://b23.tv/public") == f"https://www.bilibili.com/video/{_BVID}/"
-        assert await sources.search("测试", "qishui", 5) == []
+        assert await sources.search("测试", "kugou", 5) == []
 
 
 @pytest.mark.asyncio
@@ -271,22 +284,6 @@ async def test_bilibili_video_requires_one_public_mp4(format_name: str, preview:
         assert await sources.bilibili_video_url(_BVID) is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("encrypted", [True, False])
-async def test_qishui_only_returns_unencrypted_public_media(encrypted: bool) -> None:
-    url = "https://cdn.douyinvod.com/public-audio"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["track_id"] == _TRACK_ID
-        page_data = {"loaderData": {"track_page": {"track_id": _TRACK_ID, "audioWithLyricsOption": {
-            "status_code": 0, "encrypt": encrypted, "url": url,
-        }}}}
-        return httpx.Response(200, text=f"<script>window._ROUTER_DATA={json.dumps(page_data)}</script>")
-
-    async with _sources(handler) as sources:
-        assert await sources.audio_url("qishui", _TRACK_ID) == (None if encrypted else url)
-
-
 def _plugin() -> MusicPlugin:
     plugin = MusicPlugin()
     plugin._plugin_config_instance = MusicPluginConfig()
@@ -296,7 +293,6 @@ def _plugin() -> MusicPlugin:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("alias", "platform"), [
-    ("汽", "qishui"), ("QS", "qishui"),
     ("B", "bilibili"), ("BiLi", "bilibili"), ("哔哩", "bilibili"), ("哔站", "bilibili"),
     ("酷", "kugou"), ("KG", "kugou"),
     ("WY", "163"), ("WYY", "163"), ("NCM", "163"), ("QQ", "qq"),
@@ -403,6 +399,7 @@ async def test_bilibili_video_mode_sends_video_or_reports_failure(use_tool: bool
     reference = f"/shared/{path.name}"
     plugin._api = SimpleNamespace(
         search=AsyncMock(return_value=[song]),
+        get_bilibili_denied_ids=AsyncMock(return_value=set()),
         get_bilibili_video_url=AsyncMock(return_value=_BILI_MP4_URL if has_mp4 else None),
     )
     plugin._audio_cache = SimpleNamespace(
@@ -445,6 +442,7 @@ async def test_bilibili_playback_access_failure_explains_sessdata_without_sendin
     reason = "该 B 站投稿为充电专属，请填写具备观看权限的账号 SESSDATA。"
     plugin._api = SimpleNamespace(
         search=AsyncMock(return_value=[SongInfo(_BVID, "音乐视频", "", "", "bilibili")]),
+        get_bilibili_denied_ids=AsyncMock(return_value=set()),
         get_bilibili_video_url=AsyncMock(side_effect=BilibiliAccessError(reason)),
         get_song_url=AsyncMock(side_effect=BilibiliAccessError(reason)),
     )

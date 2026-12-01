@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Dict, List, Tuple
+from typing import Dict, List, Literal, Tuple
 from unittest.mock import AsyncMock, Mock, call
 
 import json
@@ -9,8 +9,9 @@ import json
 import pytest
 
 from maibot_music_test_target.artist_matching import ArtistMatch, match_artist, match_credits
-from maibot_music_test_target.music_models import MusicAPIResponseError, SongInfo, normalized_song_text
+from maibot_music_test_target.music_models import AlbumOwnership, MusicAPIResponseError, SongInfo, normalized_song_text
 from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
+from maibot_music_test_target.song_ranking import SongSortStrategy
 
 _SONGS = (
     SongInfo("1", "翻唱版", "Radiohead Tribute", "", "163"),
@@ -18,6 +19,16 @@ _SONGS = (
     SongInfo("3", "其他版本", "其他歌手", "", "163"),
     SongInfo("4", "独唱版", "林俊杰", "", "163"),
 )
+_VERSION_SONGS = (
+    SongInfo("cover", "【翻唱】晴天", "翻唱歌手", "翻唱专辑", "163"),
+    SongInfo("unmarked", "晴天", "未知歌手", "", "163"),
+    SongInfo("album", "晴天", "发行歌手", "正式专辑", "163"),
+    SongInfo("original", "晴天 - （原唱）", "原唱歌手", "", "163"),
+    SongInfo("original_album", "晴天 - Original Version", "原唱歌手", "原版专辑", "163"),
+)
+_VERSION_ALBUM_OWNERSHIP = {
+    "cover": AlbumOwnership.UNOWNED, "album": AlbumOwnership.OWNED, "original_album": AlbumOwnership.OWNED,
+}
 
 
 @pytest.fixture
@@ -33,7 +44,10 @@ def music_plugin() -> MusicPlugin:
         llm=SimpleNamespace(generate=AsyncMock(return_value={"success": True, "response": "2"})),
         logger=Mock(),
     )
-    plugin._api = SimpleNamespace(search=AsyncMock(return_value=list(_SONGS)))
+    plugin._api = SimpleNamespace(
+        search=AsyncMock(return_value=list(_SONGS)), get_album_ownership=AsyncMock(return_value={}),
+        get_bilibili_denied_ids=AsyncMock(return_value=set()),
+    )
     plugin._send_song = AsyncMock(return_value=True)
     return plugin
 
@@ -62,6 +76,204 @@ async def test_music_command_ranks_list_and_selects_by_rank(
 
     assert (await music_plugin.handle_select_command(stream_id="stream", text="/选歌 1"))[0]
     music_plugin._send_song.assert_awaited_once_with(expected[0], "stream", silent=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strategy", "expected_indices"), [
+    ("default", (0, 1, 2, 3, 4)),
+    ("original", (3, 4, 1, 2, 0)),
+    ("album", (2, 4, 1, 3)),
+    ("original_album", (4, 3, 2, 1)),
+])
+async def test_music_command_ranks_versions_within_the_first_platform(
+    music_plugin: MusicPlugin, strategy: SongSortStrategy, expected_indices: Tuple[int, ...],
+) -> None:
+    music_plugin.config.music.search_sort_strategy = strategy
+    music_plugin.config.music.platform_priority = ["163", "qq"]
+    music_plugin._api.search.return_value = list(_VERSION_SONGS)
+    music_plugin._api.get_album_ownership.return_value = _VERSION_ALBUM_OWNERSHIP
+    expected = [_VERSION_SONGS[index] for index in expected_indices]
+
+    assert (await music_plugin.handle_music_command(stream_id="stream", text="/点歌 晴天"))[0]
+    music_plugin._api.search.assert_awaited_once_with("晴天", "163", limit=5)
+    text = music_plugin.ctx.send.text.await_args.args[0]
+    assert text.splitlines()[1:-1] == [f"  {index}. {song.display()}" for index, song in enumerate(expected, 1)]
+    if strategy in {"album", "original_album"}:
+        music_plugin._api.get_album_ownership.assert_awaited_once_with("163", list(_VERSION_SONGS))
+    else:
+        music_plugin._api.get_album_ownership.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("query", "selected_id"), [
+    ("晴天", "original"),
+    ("晴天 翻唱歌手", "cover"),
+    ("晴天《翻唱专辑》", "cover"),
+    ("晴天Cover", "cover"),
+    ("晴天 现场版", "live"),
+])
+async def test_explicit_song_request_takes_priority_over_version_sorting(
+    music_plugin: MusicPlugin, query: str, selected_id: str,
+) -> None:
+    music_plugin.config.music.search_sort_strategy = "original_album"
+    songs = [
+        SongInfo("unrelated", "晴天以后（原唱）", "其他歌手", "其他专辑", "163"),
+        SongInfo("live", "晴天现场版", "原唱歌手", "现场专辑", "163"),
+        *_VERSION_SONGS[:2],
+        _VERSION_SONGS[3],
+    ]
+    music_plugin._api.search.return_value = songs
+
+    await music_plugin.handle_search_music(query=query, stream_id="stream")
+
+    selected = next(song for song in songs if song.song_id == selected_id)
+    music_plugin._send_song.assert_awaited_once_with(selected, "stream", silent=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_select_first", [True, False], ids=["auto-first", "llm"])
+async def test_tool_uses_version_strategy_before_artist_preferences(
+    music_plugin: MusicPlugin, auto_select_first: bool,
+) -> None:
+    music = music_plugin.config.music
+    music.search_sort_strategy = "original_album"
+    music.preferred_artists = ["翻唱歌手"]
+    music.auto_select_first = auto_select_first
+    music.llm_select_song = True
+    music_plugin._api.search.return_value = list(_VERSION_SONGS)
+    music_plugin._api.get_album_ownership.return_value = _VERSION_ALBUM_OWNERSHIP
+    music_plugin.ctx.llm.generate.return_value = {"success": True, "response": "1"}
+
+    await music_plugin.handle_search_music(query="晴天", stream_id="stream")
+
+    music_plugin._send_song.assert_awaited_once_with(_VERSION_SONGS[4], "stream", silent=True)
+    if auto_select_first:
+        music_plugin.ctx.llm.generate.assert_not_awaited()
+    else:
+        prompt = music_plugin.ctx.llm.generate.await_args.args[0]
+        candidates = json.loads(prompt[1]["content"])["candidates"]
+        assert candidates[0]["album"] == _VERSION_SONGS[4].album
+        assert _VERSION_SONGS[0].album not in [candidate["album"] for candidate in candidates]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_other_platform", [False, True])
+async def test_unowned_paid_album_is_hidden_even_for_an_explicit_album_request(
+    music_plugin: MusicPlugin, use_other_platform: bool,
+) -> None:
+    music_plugin.config.music.search_sort_strategy = "album"
+    music_plugin.config.music.platform_priority = ["163", "qq"] if use_other_platform else ["163"]
+    unowned = _VERSION_SONGS[0]
+    alternative = SongInfo("1", "晴天", "翻唱歌手", "数字专辑", "qq")
+    music_plugin._api.search.side_effect = [[unowned], [alternative]]
+    music_plugin._api.get_album_ownership.side_effect = [{unowned.song_id: AlbumOwnership.UNOWNED}, {}]
+    query = f"晴天《{unowned.album}》"
+
+    result = await music_plugin.handle_search_music(query=query, stream_id="stream")
+
+    if use_other_platform:
+        assert music_plugin._api.search.await_args_list == [call(query, "163", limit=5), call(query, "qq", limit=5)]
+        music_plugin._send_song.assert_awaited_once_with(alternative, "stream", silent=True)
+    else:
+        assert "当前账号未购买的数字专辑" in result["content"]
+        music_plugin._api.search.assert_awaited_once_with(query, "163", limit=5)
+        music_plugin._send_song.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_source_switch_skips_unowned_album_and_keeps_searching_the_same_work(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.search_sort_strategy = "album"
+    music_plugin.config.music.platform_priority = ["163", "qq"]
+    selected = SongInfo("1", "晴天", "歌手", "", "163")
+    unowned = SongInfo("2", selected.name, selected.artists, "未购专辑", "qq")
+    alternate = SongInfo("3", selected.name, selected.artists, "已购专辑", "qq")
+    music_plugin._api.search.side_effect = [[selected], [selected], [unowned], [alternate]]
+    music_plugin._api.get_album_ownership.side_effect = [
+        {}, {}, {unowned.song_id: AlbumOwnership.UNOWNED}, {alternate.song_id: AlbumOwnership.OWNED},
+    ]
+    music_plugin._send_song.side_effect = [False, True]
+
+    await music_plugin.handle_search_music(query=selected.name, stream_id="stream")
+
+    exact_query = f"{selected.name} {selected.artists}"
+    assert music_plugin._api.search.await_args_list == [
+        call(selected.name, "163", limit=5), call(exact_query, "163", limit=5),
+        call(exact_query, "qq", limit=5), call(selected.name, "qq", limit=5),
+    ]
+    assert music_plugin._send_song.await_args_list == [
+        call(selected, "stream", silent=True), call(alternate, "stream", silent=True),
+    ]
+
+
+def test_song_sort_strategy_is_a_localized_webui_select() -> None:
+    plugin = MusicPlugin()
+    schema = plugin.get_webui_config_schema()["sections"]["music"]["fields"]["search_sort_strategy"]
+
+    assert schema["label"] == "点歌排序策略"
+    assert schema["type"] == "select" and schema["choices"] == ["default", "original", "album", "original_album"]
+    assert schema["i18n"]["zh-CN"]["choice:original"] == "原唱优先"
+    assert schema["i18n"]["zh-CN"]["choice:album"] == "已购专辑优先"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("output_mode", "play_mode", "filter_results"), [
+    ("voice", "card", True), ("video", "card", True), ("inherit", "voice", True),
+    ("inherit", "card", False), ("inherit", "link_card", False),
+])
+async def test_bilibili_permission_filter_only_applies_to_media_candidates(
+    music_plugin: MusicPlugin,
+    output_mode: Literal["voice", "video", "inherit"],
+    play_mode: Literal["voice", "card", "link_card"],
+    filter_results: bool,
+) -> None:
+    music_plugin.config.bilibili.output_mode = output_mode
+    music_plugin.config.music.play_mode = play_mode
+    songs = [
+        SongInfo("av1", "充电专属候选", "", "", "bilibili"),
+        SongInfo("av2", "公开候选", "", "", "bilibili"),
+        SongInfo("av3", "权限未知候选", "", "", "bilibili"),
+    ]
+    music_plugin._api.search.return_value = songs
+    music_plugin._api.get_bilibili_denied_ids.return_value = {"av1"}
+
+    assert (await music_plugin.handle_music_command(stream_id="stream", text="/点歌 B站 歌曲"))[0]
+
+    text = music_plugin.ctx.send.text.await_args.args[0]
+    assert "公开候选" in text and "权限未知候选" in text
+    assert ("充电专属候选" in text) is not filter_results
+    if filter_results:
+        music_plugin._api.get_bilibili_denied_ids.assert_awaited_once_with(songs)
+    else:
+        music_plugin._api.get_bilibili_denied_ids.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bilibili_fully_denied_search_continues_to_the_next_enabled_platform(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.bilibili.output_mode = "video"
+    music_plugin.config.music.platform_priority = ["bilibili", "163"]
+    blocked = SongInfo("av1", "充电专属", "", "", "bilibili")
+    alternative = _SONGS[0]
+    music_plugin._api.search.side_effect = [[blocked], [alternative]]
+    music_plugin._api.get_bilibili_denied_ids.return_value = {blocked.song_id}
+
+    await music_plugin.handle_search_music(query="歌曲", stream_id="stream")
+
+    assert music_plugin._api.search.await_args_list == [call("歌曲", "bilibili", limit=5), call("歌曲", "163", limit=5)]
+    music_plugin._send_song.assert_awaited_once_with(alternative, "stream", silent=True)
+
+
+@pytest.mark.asyncio
+async def test_kugou_album_sort_keeps_songs_when_ownership_is_unknown(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.search_sort_strategy = "album"
+    priced = SongInfo("1", "歌曲", "歌手", "付费专辑", "kugou", album_id="42", priced_album=True)
+    other = SongInfo("2", "歌曲", "歌手", "另一张专辑", "kugou")
+    music_plugin._api.search.return_value = [priced, other]
+    music_plugin._api.get_album_ownership.return_value = {}
+
+    assert (await music_plugin.handle_music_command(stream_id="stream", text="/点歌 酷狗 歌曲"))[0]
+
+    text = music_plugin.ctx.send.text.await_args.args[0]
+    assert text.splitlines()[1:-1] == [f"  1. {priced.display()}", f"  2. {other.display()}"]
 
 
 @pytest.mark.asyncio
@@ -178,7 +390,8 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
     config = plugin.build_default_config()
     config["music"] = {"default_platform": "qq"}
     config["plugin"]["config_version"] = "1.11.0"
-    config["qishui"]["search_api_key"] = config["card_sign"]["token"] = config["napcat"]["http_token"] = "other-token"
+    config["qishui"] = {"search_api_key": "other-token"}
+    config["card_sign"]["token"] = config["napcat"]["http_token"] = "other-token"
 
     for music_u, uin, key, sessdata, eligible in [
         ("  ", "10001", "", "  ", []), ("expired", "", "key-only", "", ["163"]),
@@ -192,6 +405,7 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
         normalized, _ = plugin.normalize_plugin_config(config)
         assert normalized["music"]["platform_priority"] == []
         assert "default_platform" not in normalized["music"]
+        assert "qishui" not in normalized
         sections = plugin.get_webui_config_schema()["sections"]
         field = sections["music"]["fields"]["platform_priority"]
         assert field["type"] == "select" and field["multiple"]
@@ -199,7 +413,7 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
         assert field["disabled"] is (not eligible)
 
     assert list(sections) == sorted(sections, key=lambda name: sections[name]["order"]) == [
-        "plugin", "music", "netease", "qq", "qishui", "bilibili", "card_sign", "napcat",
+        "plugin", "music", "netease", "qq", "kugou", "bilibili", "card_sign", "napcat",
     ]
     assert field["i18n"]["zh-CN"]["choice:qq"] == "QQ 音乐"
     assert field["i18n"]["zh-CN"]["choice:bilibili"] == "B 站"
@@ -208,6 +422,34 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
     plugin.set_plugin_config(config)
     assert plugin.config.music.platform_priority == ["bilibili", "qq", "163"]
     assert plugin.config.bilibili.sessdata == "expired%2Cvalue"
+    plugin._get_api.assert_not_called()
+
+
+@pytest.mark.parametrize(("legacy_priority", "remaining_priority"), [
+    (["kugou"], []), (["bilibili", "kugou", "qq"], ["bilibili", "qq"]),
+])
+def test_legacy_kugou_config_is_removed_from_priority(
+    legacy_priority: List[str], remaining_priority: List[str],
+) -> None:
+    plugin = MusicPlugin()
+    plugin._get_api = Mock(side_effect=AssertionError("配置检查不应联网"))
+    config = plugin.build_default_config()
+    config["plugin"]["config_version"] = "1.18.0"
+    config["kugou"] = {"purchase_api_url": "https://legacy.example.test", "userid": "123456", "token": "legacy-token"}
+    config["qq"] = {"uin": "10001", "qqmusic_key": "test-qq-key"}
+    config["bilibili"]["sessdata"] = "test-bilibili-session"
+    config["music"]["platform_priority"] = legacy_priority
+
+    normalized, changed = plugin.normalize_plugin_config(config)
+
+    sections = plugin.get_webui_config_schema()["sections"]
+    assert changed
+    assert normalized["kugou"] == {"KuGoo": "", "kg_mid": "", "kg_dfid": ""}
+    kugou_fields = sections["kugou"]["fields"]
+    assert list(kugou_fields) == ["KuGoo", "kg_mid", "kg_dfid"]
+    assert all(field["input_type"] == "password" for field in kugou_fields.values())
+    assert normalized["music"]["platform_priority"] == remaining_priority
+    assert sections["music"]["fields"]["platform_priority"]["choices"] == ["qq", "bilibili"]
     plugin._get_api.assert_not_called()
 
 

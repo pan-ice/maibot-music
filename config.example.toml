@@ -1,6 +1,6 @@
 [plugin]
 enabled = true
-config_version = "1.15.0"
+config_version = "1.21.0"
 
 [music]
 platform_priority = []   # 示例：["qq", "163"]；仅可加入已填写 Cookie 的平台，未加入的不自动搜索
@@ -9,6 +9,7 @@ auto_parse_url = true
 auto_parse_bilibili_url = false   # 默认不自动响应普通 B 站视频分享
 auto_parse_card = true
 search_limit = 5
+search_sort_strategy = "default"
 preferred_artists = []
 artist_aliases = []   # 示例：[{name = "常用署名", aliases = ["英文名", "艺名"]}]
 fuzzy_artist_matching = true
@@ -32,9 +33,10 @@ csrf_token = ""     # __csrf CSRF 令牌，与 MUSIC_U 配对
 uin = ""                # QQ音乐登录账号，搜索必需
 qqmusic_key = ""        # QQ音乐登录凭证，搜索必需，账号权益影响可播放范围
 
-[qishui]
-search_api_url = ""  # 自建 SodaServer 的基础地址；留空时可以解析单曲链接，不能按关键词搜索
-search_api_key = ""  # SodaServer X-Server-Key，未开启鉴权可留空
+[kugou]
+KuGoo = ""    # 登录播放：只填 KuGoo 的完整原值，不带 KuGoo=，保留原编码
+kg_mid = ""   # 可选，只填同一浏览器中 kg_mid 的值
+kg_dfid = ""  # 可选，只填同一浏览器中 kg_dfid 的值
 
 [bilibili]
 sessdata = ""  # B 站 Cookie 中的 SESSDATA；充电专属须使用已有观看权的账号

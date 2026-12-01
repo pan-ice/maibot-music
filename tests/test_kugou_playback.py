@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict
+from unittest.mock import AsyncMock, Mock
+
+import json
+
+import httpx
+import pytest
+
+from maibot_music_test_target.kugou_playback import KugouPlayback
+from maibot_music_test_target.music_models import MusicPlaybackError, SongInfo
+from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
+
+_HASH = "A" * 32
+_SONG = SongInfo(f"{_HASH}:42", "专辑单曲", "歌手", "数字专辑", "kugou")
+_URL = "https://sharefs.kugou.com/music/album-track.mp3?ticket=private-ticket"
+_COOKIES = {"KuGoo": "KugooID=42&t=test%2Btoken%3D&NickName=sample", "kg_mid": "test-mid", "kg_dfid": "test-dfid"}
+
+
+def _info(**fields: Any) -> Dict[str, Any]:
+    return {"status": 1, "errcode": 0, "hash": _HASH.lower(), "albumid": 42, "album_audio_id": 120,
+            "url": _URL, **fields}
+
+
+def _page(**fields: Any) -> str:
+    tracks = [{"hash": _HASH, "album_id": "42", "mixsongid": 120, "encode_album_audio_id": "mix120", **fields}]
+    return f"<script>var dataFromSmarty = {json.dumps(tracks)}, other = 42;</script>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [_SONG.song_id, f"{_HASH}:0", "slug:oldslug", "mixsong:mix120"])
+async def test_direct_http_playback_and_cookie_scope(identity: str) -> None:
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        assert request.method == "GET" and "token" not in str(request.url)
+        if request.url.host == "www.kugou.com":
+            assert "Cookie" not in request.headers
+            return httpx.Response(200, text=_page(), headers={"set-cookie": "tracker=page; Domain=.kugou.com; Path=/"})
+        assert (request.url.host, request.url.path) == ("m.kugou.com", "/app/i/getSongInfo.php")
+        assert dict(request.url.params) == {"cmd": "playInfo", "hash": _HASH,
+                                            "album_id": "0" if identity.endswith(":0") else "42"}
+        assert request.headers["Cookie"] == "; ".join(f"{name}={value}" for name, value in _COOKIES.items())
+        return httpx.Response(200, json=_info())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), cookies={"tracker": "private"}) as client:
+        result = await KugouPlayback(client, {**_COOKIES, "analytics": "ignored"}).resolve(identity)
+    assert (result.song_id, result.url) == (_SONG.song_id, _URL)
+    assert "private-ticket" not in repr(result)
+    assert hosts == (["www.kugou.com"] if identity.startswith(("slug:", "mixsong:")) else []) + ["m.kugou.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "reason"), [
+    ({"is_free_part": 1}, "试听"), ({"is_free_part": "1"}, "试听"), ({"is_free_part": None}, "完整"),
+    ({"status": 0, "error": "需要付费"}, "需要付费"), ({"status": 0, "error": "无版权"}, "无版权"),
+    ({"errcode": 30020}, "30020"), ({"errcode": "private-ticket", "error": "private-ticket"}, "未知"),
+    ({"hash": "B" * 32}, "所选专辑"), ({"albumid": 7}, "所选专辑"), ({"url": ""}, "MP3/M4A"),
+    ({"url": "https://kugou.com.example.test/test.mp3"}, "MP3/M4A"),
+    ({"url": "http://sharefs.kugou.com/test.mp3"}, "MP3/M4A"), ({"url": "blob:protected"}, "MP3/M4A"),
+    ({"url": "https://sharefs.kugou.com/encrypted.kgm"}, "MP3/M4A"),
+])
+async def test_denied_preview_wrong_recording_and_unsafe_streams(fields: Dict[str, Any], reason: str) -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=_info(**fields)))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(MusicPlaybackError, match=reason) as error:
+            await KugouPlayback(client, _COOKIES).resolve(_SONG.song_id)
+    assert "private-ticket" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["page_redirect", "api_redirect", "invalid_page", "wrong_slug", "wrong_mix_id",
+                                      "invalid_json", "http", "network"])
+async def test_bad_share_or_api_response_never_forwards_credentials_or_private_errors(failure: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host in {"www.kugou.com", "m.kugou.com"}
+        if request.url.host == "www.kugou.com":
+            assert "cookie" not in request.headers
+            if failure == "page_redirect":
+                return httpx.Response(302, headers={"location": "https://example.test/"})
+            if failure == "invalid_page":
+                return httpx.Response(200, text="<script>var dataFromSmarty = [broken</script>")
+            return httpx.Response(200, text=_page(encode_album_audio_id="other" if failure == "wrong_slug" else "mix120"))
+        if failure == "wrong_mix_id":
+            return httpx.Response(200, json=_info(album_audio_id=99))
+        if failure == "api_redirect":
+            return httpx.Response(307, headers={"location": "https://example.test/private-ticket"})
+        if failure == "invalid_json":
+            return httpx.Response(200, text="<html>private-ticket</html>")
+        if failure == "http":
+            return httpx.Response(403, text="private-ticket")
+        if failure == "network":
+            raise httpx.ReadError("private-ticket")
+        pytest.fail("无效的分享页不应请求播放接口")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        with pytest.raises(MusicPlaybackError) as error:
+            await KugouPlayback(client, _COOKIES).resolve("mixsong:mix120")
+    assert "private-ticket" not in str(error.value) and _COOKIES["KuGoo"] not in str(error.value)
+
+
+@pytest.mark.parametrize("explicit", [{}, {"KuGoo": "KugooID=43&t=new-token", "kg_dfid": ""}])
+def test_legacy_cookie_migrates_only_playback_fields_and_keeps_explicit_edits(explicit: Dict[str, str]) -> None:
+    plugin = MusicPlugin()
+    config = plugin.build_default_config()
+    config["plugin"]["config_version"] = "1.20.0"
+    header = "; ".join(f"{name}={value}" for name, value in _COOKIES.items())
+    config["kugou"] = {"cookie": f"Cookie: {header}; analytics=test-tracker", **explicit}
+    normalized, changed = plugin.normalize_plugin_config(config)
+    assert changed and normalized["kugou"] == {**_COOKIES, **explicit}
+    assert plugin.normalize_plugin_config(normalized) == (normalized, False)
+    assert "kugou" not in plugin.get_webui_config_schema()["sections"]["music"]["fields"]["platform_priority"]["choices"]
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("KuGoo", "KuGoo=fake-secret"), ("kg_mid", "fake-secret; kg_dfid=other"),
+    ("kg_dfid", "fake-secret\r\nOther: header"), ("cookie", "session=fake-secret\r\nOther: header"),
+])
+def test_cookie_errors_do_not_expose_values(name: str, value: str) -> None:
+    plugin = MusicPlugin()
+    config = plugin.build_default_config()
+    config["kugou"] = {name: value}
+    with pytest.raises(ValueError) as error:
+        plugin.normalize_plugin_config(config)
+    assert "fake-secret" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_tool", [False, True])
+@pytest.mark.parametrize("share_link", [False, True])
+async def test_command_and_tool_recheck_entitlement_before_using_cache(
+    monkeypatch: pytest.MonkeyPatch, use_tool: bool, share_link: bool,
+) -> None:
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = MusicPluginConfig()
+    plugin.config.kugou.KuGoo = _COOKIES["KuGoo"]
+    plugin.config.music.play_mode = "voice"
+    plugin.config.music.voice_source = "remote"
+    plugin._ctx = SimpleNamespace(send=SimpleNamespace(text=AsyncMock(return_value=True),
+                                                       custom=AsyncMock(return_value=True)), logger=Mock())
+    path = Path("cache/authorized.mp3")
+    cache = SimpleNamespace(get_or_download=AsyncMock(return_value=path), napcat_path=Mock(return_value="/shared/song.mp3"),
+                            release=AsyncMock())
+    plugin._audio_cache = cache
+    api = plugin._get_api()
+    search = AsyncMock(return_value=[_SONG])
+    monkeypatch.setattr(api, "search", search)
+    responses = iter([_info(), _info(status=0, error="需要付费")])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.kugou.com":
+            return httpx.Response(200, text=_page())
+        return httpx.Response(200, json=next(responses))
+
+    query = "https://www.kugou.com/mixsong/mix120.html" if share_link else _SONG.name
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(api, "_kugou", KugouPlayback(client, _COOKIES))
+            for allowed in (True, False):
+                if use_tool:
+                    receipt = await plugin.handle_search_music(query=query, platform="酷狗", stream_id="stream")
+                    assert ("已发送酷狗音乐音频" if allowed else "需要付费") in receipt["content"]
+                else:
+                    sent, _, _ = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 酷狗 {query}")
+                    assert sent is allowed
+        cache.get_or_download.assert_awaited_once_with("kugou", _SONG.song_id, _URL)
+        cache.release.assert_awaited_once_with(path)
+        plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": "/shared/song.mp3"}, "stream")
+        if use_tool:
+            plugin.ctx.send.text.assert_not_awaited()
+        else:
+            assert "需要付费" in plugin.ctx.send.text.await_args.args[0]
+        if share_link:
+            search.assert_not_awaited()
+    finally:
+        await api.close()
+    assert api._kugou_client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_kugou_voice_starts_cache_without_changing_other_send_modes(tmp_path: Path) -> None:
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = MusicPluginConfig()
+    plugin.config.kugou.KuGoo = _COOKIES["KuGoo"]
+    assert plugin._send_mode(_SONG) == "original_page"
+    plugin.config.music.play_mode = "link_card"
+    assert plugin._send_mode(_SONG) == "link_card"
+    plugin.config.music.play_mode = "voice"
+    plugin.config.music.voice_source = "remote"
+    plugin.config.music.cache_storage_dir = str(tmp_path / "cache")
+    try:
+        await plugin._start_audio_cache()
+        assert plugin._audio_cache is not None
+        assert plugin._send_mode(_SONG) == "voice"
+        plugin.config.kugou.KuGoo = ""
+        assert plugin._send_mode(_SONG) == "original_page"
+    finally:
+        await plugin._stop_audio_cache()
+
+
+@pytest.mark.asyncio
+async def test_device_cookies_alone_do_not_enable_login_playback(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = MusicPluginConfig()
+    plugin.config.kugou.kg_mid = _COOKIES["kg_mid"]
+    plugin.config.kugou.kg_dfid = _COOKIES["kg_dfid"]
+    plugin.config.music.play_mode = "voice"
+    plugin.config.music.voice_source = "remote"
+    read = AsyncMock()
+    monkeypatch.setattr(KugouPlayback, "_read", read)
+    try:
+        await plugin._start_audio_cache()
+        assert plugin._audio_cache is None
+        assert plugin._send_mode(_SONG) == "original_page"
+        with pytest.raises(MusicPlaybackError, match="KuGoo"):
+            await plugin._get_api().get_song_url(_SONG.song_id, "kugou")
+        read.assert_not_awaited()
+    finally:
+        await plugin._close_http_clients()
+        await plugin._stop_audio_cache()

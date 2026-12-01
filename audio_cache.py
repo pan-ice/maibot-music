@@ -13,10 +13,11 @@ import hashlib
 import os
 import re
 import time
+
 import httpx
 
-from .platforms import M4A_PLATFORMS
-from .url_parser import is_public_media_url, public_song_page
+from .platforms import M4A_PLATFORMS, PUBLIC_PLATFORMS
+from .url_parser import is_public_media_url, kugou_audio_format, public_song_page
 
 _MP3_CONTENT_TYPES = frozenset({
     "audio/mpeg",
@@ -28,7 +29,7 @@ _M4A_CONTENT_TYPES = frozenset({"audio/mp4", "audio/m4a", "audio/x-m4a", "video/
 _MP4_CONTENT_TYPES = frozenset({"video/mp4", "application/octet-stream"})
 _MEDIA_CONTENT_TYPES = {"mp3": _MP3_CONTENT_TYPES, "m4a": _M4A_CONTENT_TYPES, "mp4": _MP4_CONTENT_TYPES}
 _MediaFormat = Literal["mp3", "m4a", "mp4"]
-_M4A_CACHE_PREFIXES = tuple(f"{platform}_" for platform in M4A_PLATFORMS)
+_M4A_CACHE_PREFIXES = tuple(f"{platform}_" for platform in (*M4A_PLATFORMS, "kugou"))
 _DOWNLOAD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 _PUBLIC_DOWNLOAD_USER_AGENT = _DOWNLOAD_USER_AGENT + " Chrome/130.0.0.0 Safari/537.36"
 _MEDIA_DOWNLOAD_HEADERS = {
@@ -41,7 +42,7 @@ _MEDIA_DOWNLOAD_HEADERS = {
         "Referer": "https://y.qq.com/",
     },
     "bilibili": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Range": "bytes=0-"},
-    "qishui": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Referer": "https://www.qishui.com/", "Range": "bytes=0-"},
+    "kugou": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Referer": "https://www.kugou.com/"},
 }
 _SAFE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9_-]+")
 _MPEG1_LAYER3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
@@ -126,6 +127,16 @@ class MusicAudioCache:
 
     async def get_or_download(self, platform: str, song_id: str, audio_url: str) -> Path:
         """返回已加发送保护的缓存文件；缓存不存在时下载对应格式的音频。"""
+        if platform == "kugou":
+            audio_format = kugou_audio_format(audio_url)
+            if audio_format is None:
+                raise AudioCacheError("酷狗未提供受支持的官方音频地址")
+            if not re.fullmatch(r"[0-9A-Fa-f]{32}:[0-9]+", song_id):
+                raise AudioCacheError("缺少可核对整曲文件的酷狗曲目标识")
+            try:
+                return await self._get_or_download(platform, song_id, audio_url, audio_format)
+            except httpx.RequestError as exc:
+                raise AudioCacheError(f"酷狗音频 CDN 请求失败：{type(exc).__name__}") from None
         media_format: _MediaFormat = "m4a" if platform in M4A_PLATFORMS else "mp3"
         return await self._get_or_download(platform, song_id, audio_url, media_format)
 
@@ -144,7 +155,9 @@ class MusicAudioCache:
                 async with self._state_lock:
                     if await asyncio.to_thread(target_path.is_symlink):
                         await asyncio.to_thread(target_path.unlink)
-                    cache_hit = await asyncio.to_thread(self._is_valid_cache_file, target_path, media_format)
+                    cache_hit = platform != "kugou" and await asyncio.to_thread(
+                        self._is_valid_cache_file, target_path, media_format,
+                    )
                     if cache_hit:
                         await asyncio.to_thread(os.utime, target_path, None)
                     self._active_paths[target_key] = self._active_paths.get(target_key, 0) + 1
@@ -213,7 +226,7 @@ class MusicAudioCache:
     async def _open_media_stream(
         self, url: str, headers: Dict[str, str], platform: str, media_label: str,
     ) -> AsyncIterator[httpx.Response]:
-        if platform not in M4A_PLATFORMS:
+        if platform not in PUBLIC_PLATFORMS:
             async with self._client.stream("GET", url, headers=headers) as response:
                 yield response
             return
@@ -235,8 +248,9 @@ class MusicAudioCache:
     async def _download(
         self, platform: str, song_id: str, url: str, target_path: Path, media_format: _MediaFormat,
     ) -> None:
-        is_public_media = media_format != "mp3"
+        is_public_media = platform in PUBLIC_PLATFORMS
         media_label = "视频" if media_format == "mp4" else "音频"
+        expected_hash = song_id.partition(":")[0].lower() if platform == "kugou" else ""
         temp_path = target_path.with_suffix(f".{media_format}.part")
         await asyncio.to_thread(temp_path.unlink, missing_ok=True)
         headers = _MEDIA_DOWNLOAD_HEADERS.get(platform, {})
@@ -255,7 +269,7 @@ class MusicAudioCache:
                     content_range = response.headers.get("content-range", "")
                     requested_range = re.fullmatch(r"bytes 0-([0-9]+)/([0-9]+)", content_range)
                     if not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
-                        media_item = "音轨" if media_format == "m4a" else "视频"
+                        media_item = "视频" if media_format == "mp4" else "音轨"
                         raise AudioCacheError(f"{media_label} CDN 未返回完整{media_item}")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type and content_type not in _MEDIA_CONTENT_TYPES[media_format]:
@@ -269,8 +283,15 @@ class MusicAudioCache:
                         raise AudioCacheError(f"{media_label}响应的 Content-Length 无效") from exc
                     if declared_size > self.max_file_size_bytes:
                         raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                    if (expected_hash and response.headers.get("etag", "").lower() == f'"{expected_hash}"'
+                            and await asyncio.to_thread(
+                                self._verified_kugou_cache, target_path, media_format, declared_size, expected_hash,
+                            )):
+                        await asyncio.to_thread(os.utime, target_path, None)
+                        return
 
                 total_size = 0
+                digest = hashlib.md5(usedforsecurity=False) if expected_hash else None
                 resources = ExitStack()
                 try:
                     file = await _run_disk_io(lambda: resources.enter_context(temp_path.open("wb")))
@@ -280,10 +301,14 @@ class MusicAudioCache:
                         total_size += len(chunk)
                         if total_size > self.max_file_size_bytes:
                             raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                        if digest is not None:
+                            digest.update(chunk)
                         await _run_disk_io(file.write, chunk)
                 finally:
                     await _run_disk_io(resources.close)
 
+            if digest is not None and digest.hexdigest() != expected_hash:
+                raise AudioCacheError("酷狗返回的音频与所选整曲文件不一致（可能是试听），未发送")
             if total_size == 0 or not await asyncio.to_thread(self._is_valid_cache_file, temp_path, media_format):
                 raise AudioCacheError(f"下载内容不是有效的 {media_format.upper()} 文件")
 
@@ -291,6 +316,13 @@ class MusicAudioCache:
         except BaseException:
             await asyncio.to_thread(temp_path.unlink, missing_ok=True)
             raise
+
+    @classmethod
+    def _verified_kugou_cache(cls, path: Path, media_format: _MediaFormat, size: int, expected_hash: str) -> bool:
+        if not cls._is_valid_cache_file(path, media_format) or path.stat().st_size != size:
+            return False
+        with path.open("rb") as audio:
+            return hashlib.file_digest(audio, lambda: hashlib.md5(usedforsecurity=False)).hexdigest() == expected_hash
 
     def _cleanup_sync(self) -> None:
         now = time.time()
