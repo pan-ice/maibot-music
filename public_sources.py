@@ -173,8 +173,16 @@ class PublicMusicSources:
             name = _SEARCH_HIGHLIGHT.sub("", _text(row.get("SongName")))
             if not name or public_song_page("kugou", song_id) is None:
                 continue
+            display = unescape(_SEARCH_HIGHLIGHT.sub("", _text(row.get("SingerName"))))
+            singers = row.get("Singers")
+            credits = tuple(
+                unescape(_SEARCH_HIGHLIGHT.sub("", _text(_as_dict(singer).get("name")))) for singer in singers
+            ) if isinstance(singers, list) else ()
+            if not credits or not all(credits):
+                credits = tuple(part.strip() for part in display.split("、") if part.strip())
             songs.setdefault(song_id, SongInfo(
-                song_id, unescape(name), _text(row.get("SingerName")), _text(row.get("AlbumName")), "kugou",
+                song_id, unescape(name), display or "、".join(credits), _text(row.get("AlbumName")), "kugou",
+                artist_names=credits,
                 album_id=album_id if album_id != "0" else "",
             ))
         return list(songs.values())[:limit]

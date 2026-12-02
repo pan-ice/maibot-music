@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
 import asyncio
 import importlib.util
 import sys
 import types
-from pathlib import Path
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -270,11 +271,8 @@ async def test_on_load_uses_plugin_data_dir_for_error_log(
 
 @pytest.mark.asyncio
 async def test_send_voice_audio_uses_napcat_local_path(tmp_path: Path) -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     plugin._audio_cache = FakeAudioCache(tmp_path / "163_123.mp3")
-    plugin._media_send_condition = asyncio.Condition()
-    plugin._active_media_sends = 0
-    plugin._stopping_audio_cache = False
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="local"),
     )
@@ -313,11 +311,7 @@ async def test_send_voice_audio_uses_napcat_local_path(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_qq_voice_uses_media_mid_from_song_detail() -> None:
-    plugin = object.__new__(MusicPlugin)
-    plugin._audio_cache = None
-    plugin._media_send_condition = asyncio.Condition()
-    plugin._active_media_sends = 0
-    plugin._stopping_audio_cache = False
+    plugin = MusicPlugin()
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="remote"),
     )
@@ -363,11 +357,7 @@ async def test_qq_voice_uses_media_mid_from_song_detail() -> None:
 
 @pytest.mark.asyncio
 async def test_qq_voice_resolves_media_mid_through_vkey_request() -> None:
-    plugin = object.__new__(MusicPlugin)
-    plugin._audio_cache = None
-    plugin._media_send_condition = asyncio.Condition()
-    plugin._active_media_sends = 0
-    plugin._stopping_audio_cache = False
+    plugin = MusicPlugin()
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="remote"),
     )
@@ -461,12 +451,9 @@ async def test_qq_voice_resolves_media_mid_through_vkey_request() -> None:
 
 @pytest.mark.asyncio
 async def test_voice_send_uses_source_and_cache_snapshot() -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     original_cache = object()
     plugin._audio_cache = original_cache
-    plugin._media_send_condition = asyncio.Condition()
-    plugin._active_media_sends = 0
-    plugin._stopping_audio_cache = False
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="remote"),
     )
@@ -484,11 +471,9 @@ async def test_voice_send_uses_source_and_cache_snapshot() -> None:
 
 @pytest.mark.asyncio
 async def test_voice_send_waits_until_cache_gate_opens() -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     cache = object()
     plugin._audio_cache = cache
-    plugin._media_send_condition = asyncio.Condition()
-    plugin._active_media_sends = 0
     plugin._stopping_audio_cache = True
     plugin._plugin_config_instance = types.SimpleNamespace(
         music=types.SimpleNamespace(voice_source="local"),
@@ -521,6 +506,125 @@ def _make_card_plugin(api: object) -> MusicPlugin:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_cache_reload_failure_releases_waiters_and_can_recover(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    plugin = _make_card_plugin(None)
+    plugin.config.music.play_mode = "voice"
+    plugin.config.music.voice_source = "local"
+    started, proceed = asyncio.Event(), asyncio.Event()
+
+    async def initialize() -> None:
+        started.set()
+        await proceed.wait()
+        raise PermissionError("只读目录")
+
+    cache = types.SimpleNamespace(initialize=AsyncMock(side_effect=initialize), close=AsyncMock())
+    monkeypatch.setattr(plugin_module, "MusicAudioCache", Mock(return_value=cache))
+    reload_task = asyncio.create_task(plugin.on_config_update("self", {}, "1"))
+    await asyncio.wait_for(started.wait(), 2)
+    waiter = asyncio.create_task(plugin._acquire_media_send())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    if cancel:
+        reload_task.cancel()
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError if cancel else PermissionError):
+        await reload_task
+    cache.close.assert_awaited_once()
+    reason = "取消" if cancel else "只读目录"
+    with pytest.raises(plugin_module.AudioCacheError, match=reason):
+        await asyncio.wait_for(waiter, 1)
+    with pytest.raises(plugin_module.AudioCacheError, match=reason):
+        await asyncio.wait_for(plugin._acquire_media_send(), 1)
+
+    cache.initialize.side_effect = None
+    await plugin.on_config_update("self", {}, "2")
+    try:
+        assert await asyncio.wait_for(plugin._acquire_media_send(), 1) == ("local", cache)
+        await plugin._release_media_send()
+    finally:
+        await plugin.on_unload()
+    with pytest.raises(plugin_module.AudioCacheError, match="卸载|停止"):
+        await asyncio.wait_for(plugin._acquire_media_send(), 1)
+
+
+@pytest.mark.asyncio
+async def test_hook_deadline_continues_without_leaving_a_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = _make_card_plugin(None)
+    timeout_ms = plugin.handle_music_url_parse.__maibot_component_info__.timeout_ms
+    assert plugin.config.music.cache_download_timeout_seconds * 2 < plugin_module._AUTO_PARSE_BUDGET_SECONDS < timeout_ms / 1000
+    monkeypatch.setattr(plugin_module, "_AUTO_PARSE_BUDGET_SECONDS", 0)
+    finished = asyncio.Event()
+
+    async def send(*args: object) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    plugin._send_song = send
+    message = {"session_id": "one", "processed_plain_text": "https://music.163.com/song?id=123"}
+    assert await asyncio.wait_for(plugin.handle_music_url_parse(message=message), 1) == {"action": "continue"}
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_auto_parse_intercepts_only_a_confirmed_send(confirmed: bool) -> None:
+    plugin = _make_card_plugin(None)
+    plugin._send_song = AsyncMock(return_value=confirmed)
+    for text in ("普通聊天", "/点歌 https://music.163.com/song?id=123", "https://www.bilibili.com/video/BV1GJ411x7h7"):
+        result = await plugin.handle_music_url_parse(message={"session_id": "one", "processed_plain_text": text})
+        assert result == {"action": "continue"}
+    plugin._send_song.assert_not_awaited()
+    message = {"session_id": "one", "processed_plain_text": "https://music.163.com/song?id=123"}
+    assert await plugin.handle_music_url_parse(message=message) == {"action": "abort" if confirmed else "continue"}
+    plugin._send_song.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["qq", "kugou"])
+async def test_music_card_is_delegated_without_plugin_signing(platform: str) -> None:
+    plugin = MusicPlugin()
+    config = plugin.build_default_config()
+    config["napcat"]["http_url"] = ""
+    plugin.set_plugin_config(config)
+    plugin._ctx = types.SimpleNamespace(
+        send=types.SimpleNamespace(custom=AsyncMock(return_value=True), text=AsyncMock()),
+        logger=Mock(),
+    )
+    song = SongInfo("song-id", "测试歌曲", "测试歌手", "", platform)
+    payload = {
+        "type": "custom", "url": "https://example.test/song", "audio": "https://example.test/song.mp3",
+        "title": song.name, "image": "https://example.test/cover.jpg", "content": song.artists,
+    }
+    plugin._api = types.SimpleNamespace(music_card_payload=AsyncMock(return_value=payload))
+
+    assert await plugin._send_song(song, "stream"), plugin.ctx.send.text.await_args
+    plugin.ctx.send.custom.assert_awaited_once_with("music", payload, "stream", storage_message=False)
+    plugin.ctx.send.text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_card_uses_host_stream_not_tool_identity() -> None:
+    song = SongInfo("abc", "歌曲", "歌手", "", "qq")
+    payload = {
+        "type": "custom", "url": "https://example.test/song", "audio": "https://example.test/song.mp3",
+        "title": song.name, "image": "https://example.test/cover.jpg", "content": song.artists,
+    }
+    api = types.SimpleNamespace(
+        search=AsyncMock(return_value=[song]), music_card_payload=AsyncMock(return_value=payload),
+    )
+    plugin = _make_card_plugin(api)
+    result = await plugin.handle_search_music(
+        query="歌曲", music_platform="qq", platform="qq", stream_id="one", group_id="999",
+        message={"platform": "qq", "message_info": {"group_info": {"group_id": "999"}}},
+    )
+    assert "已发送" in result["content"]
+    plugin.ctx.send.custom.assert_awaited_once_with("music", payload, "one", storage_message=False)
+
+
+@pytest.mark.asyncio
 async def test_send_music_card_netease_keeps_platform_segment() -> None:
     plugin = _make_card_plugin(types.SimpleNamespace())
     song = SongInfo(
@@ -540,103 +644,3 @@ async def test_send_music_card_netease_keeps_platform_segment() -> None:
         "stream-1",
     )
     plugin.ctx.send.text.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_send_qq_music_card_resolves_target_via_chat_streams() -> None:
-    api = types.SimpleNamespace(
-        music_card_payload=AsyncMock(return_value={"type": "custom"}),
-        napcat_send_message=AsyncMock(return_value=(True, {"status": "ok"})),
-    )
-    plugin = _make_card_plugin(api)
-    plugin._card_signer = types.SimpleNamespace(sign=AsyncMock(return_value="signed-ark-json"))
-    plugin._ctx.chat = types.SimpleNamespace(
-        get_all_streams=AsyncMock(
-            return_value=[
-                {
-                    "stream_id": "other-stream",
-                    "platform": "qq",
-                    "group_id": "",
-                    "user_id": "1",
-                },
-                {
-                    "stream_id": "stream-1",
-                    "platform": "qq",
-                    "group_id": "111222",
-                    "user_id": "2",
-                },
-            ]
-        )
-    )
-    song = SongInfo(
-        song_id="song-mid",
-        name="测试歌曲",
-        artists="测试歌手",
-        album="",
-        platform="qq",
-    )
-
-    sent = await plugin._send_music_card(song, "stream-1")
-
-    assert sent is True
-    plugin._ctx.chat.get_all_streams.assert_awaited_once_with(platform="qq")
-    plugin._card_signer.sign.assert_awaited_once_with({"type": "custom"})
-    api.napcat_send_message.assert_awaited_once_with(
-        [{"type": "json", "data": {"data": "signed-ark-json"}}], group_id="111222",
-    )
-    # 命中后写入缓存
-    assert plugin._qq_direct_targets == {"stream-1": {"group_id": "111222"}}
-
-
-@pytest.mark.asyncio
-async def test_remember_qq_direct_target_from_group_message() -> None:
-    plugin = object.__new__(MusicPlugin)
-    plugin._qq_direct_targets = {}
-    message = {
-        "platform": "qq",
-        "session_id": "stream-1",
-        "message_info": {
-            "group_info": {"group_id": "657794518", "group_name": "测试群"},
-            "user_info": {"user_id": "10001", "user_nickname": "某人"},
-        },
-    }
-
-    plugin._remember_qq_direct_target("stream-1", message)
-
-    assert plugin._qq_direct_targets == {"stream-1": {"group_id": "657794518"}}
-
-
-@pytest.mark.asyncio
-async def test_remember_qq_direct_target_from_private_message() -> None:
-    plugin = object.__new__(MusicPlugin)
-    plugin._qq_direct_targets = {}
-    message = {
-        "platform": "qq",
-        "session_id": "stream-2",
-        "message_info": {
-            "group_info": None,
-            "user_info": {"user_id": "10002", "user_nickname": "某人"},
-        },
-    }
-
-    plugin._remember_qq_direct_target("stream-2", message)
-
-    assert plugin._qq_direct_targets == {"stream-2": {"user_id": "10002"}}
-
-
-@pytest.mark.asyncio
-async def test_remember_qq_direct_target_ignores_non_qq_platform() -> None:
-    plugin = object.__new__(MusicPlugin)
-    plugin._qq_direct_targets = {}
-    message = {
-        "platform": "webui",
-        "session_id": "stream-3",
-        "message_info": {
-            "group_info": {"group_id": "1"},
-            "user_info": {"user_id": "1"},
-        },
-    }
-
-    plugin._remember_qq_direct_target("stream-3", message)
-
-    assert plugin._qq_direct_targets == {}

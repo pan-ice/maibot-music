@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import AsyncIterator
 from unittest.mock import AsyncMock
 
 import logging
 
 import anyio
+import httpx
 import pytest
 
 from maibot_music_test_target import music_api as _MODULE
@@ -43,6 +45,41 @@ def make_client() -> MusicSearchClient:
         "qqmusic_key": "configured-key",
     }
     return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "mime", "resource", "playable"), [
+    (200, "text/html", None, False), (403, "audio/mpeg", "/song.mp3", False),
+    (404, "application/octet-stream", "/song.mp3", False), (200, "text/html", "/song.mp3", False),
+    (200, "application/octet-stream", None, False), (200, "application/octet-stream", "/song.mp3", True),
+    (200, "audio/mpeg", "/stream", True),
+])
+async def test_netease_direct_probe_validates_headers_without_downloading(
+    status: int, mime: str, resource: str | None, playable: bool,
+) -> None:
+    class ProbeBody(httpx.AsyncByteStream):
+        read = False
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            self.read = True
+            yield b"payload"
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    body = ProbeBody()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if resource and request.url.host == "music.163.com":
+            return httpx.Response(302, headers={"location": f"https://music.126.net{resource}"})
+        return httpx.Response(status, headers={"content-type": mime}, stream=body)
+
+    client = make_client()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client._netease_client:
+        url = await client._get_netease_direct_url("123")
+    assert url == (f"https://music.126.net{resource}" if playable else None)
+    assert body.closed and not body.read
 
 
 @pytest.mark.asyncio
@@ -854,6 +891,41 @@ async def test_qq_vkey_logs_empty_candidates(caplog: pytest.LogCaptureFixture) -
 
 
 @pytest.mark.asyncio
+async def test_qq_paid_album_card_tries_320k_mp3_when_other_qualities_are_unavailable() -> None:
+    client = make_client()
+    song = SongInfo(
+        "song-mid", "专辑单曲", "歌手", "数字专辑", "qq", media_id="media-mid",
+        album_mid="album-mid", priced_album=True,
+    )
+    filenames = []
+    audio = "https://isure.stream.qqmusic.qq.com/M800media-mid.mp3?vkey=test-ticket"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            assert str(request.url) == audio
+            assert "Cookie" not in request.headers and "Referer" not in request.headers
+            return httpx.Response(200, headers={"Content-Type": "audio/mpeg", "Content-Length": "4096"})
+        payload = _MODULE.json.loads(request.content)
+        assert payload["comm"]["authst"] == "configured-key"
+        filename, = payload["req_0"]["param"]["filename"]
+        filenames.append(filename)
+        return httpx.Response(200, json={"code": 0, "req_0": {"code": 0, "data": {
+            "sip": ["https://isure.stream.qqmusic.qq.com/"],
+            "midurlinfo": [{"filename": filename, "purl": audio if filename.startswith("M800") else ""}],
+        }}})
+
+    cookies = httpx.Cookies()
+    cookies.set("qqmusic_key", "configured-key", domain=".qq.com")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), cookies=cookies, headers=_MODULE._QQ_HEADERS,
+    ) as client._qq_client:
+        payload = await client.music_card_payload(song)
+
+    assert payload["audio"] == audio
+    assert filenames == ["C400media-mid.m4a", "M500media-mid.mp3", "M800media-mid.mp3"]
+
+
+@pytest.mark.asyncio
 async def test_qq_music_card_uses_provided_meta_and_prefers_m4a() -> None:
     client = make_client()
     song = _MODULE.SongInfo(
@@ -869,7 +941,7 @@ async def test_qq_music_card_uses_provided_meta_and_prefers_m4a() -> None:
     client._get_qq_vkey_batch = AsyncMock(
         return_value="https://example.test/C400media-mid.m4a?vkey=secret"
     )
-    client._head_ok = AsyncMock(return_value=True)
+    client._card_audio_available = AsyncMock(return_value=True)
 
     payload = await client.qq_music_card(song)
 
@@ -883,11 +955,13 @@ async def test_qq_music_card_uses_provided_meta_and_prefers_m4a() -> None:
     }
     client.get_qq_song_detail.assert_not_awaited()
     client._get_qq_vkey_batch.assert_awaited_once_with(["C400media-mid.m4a"], "song-mid")
-    client._head_ok.assert_awaited_once_with("https://example.test/C400media-mid.m4a?vkey=secret")
+    client._card_audio_available.assert_awaited_once_with(
+        client._qq_client, "https://example.test/C400media-mid.m4a?vkey=secret",
+    )
 
 
 @pytest.mark.asyncio
-async def test_qq_music_card_m4a_head_fail_falls_back_to_mp3() -> None:
+async def test_qq_music_card_unavailable_m4a_uses_mp3() -> None:
     client = make_client()
     song = _MODULE.SongInfo(
         song_id="song-mid",
@@ -905,7 +979,7 @@ async def test_qq_music_card_m4a_head_fail_falls_back_to_mp3() -> None:
             "https://example.test/M500media-mid.mp3?vkey=secret2",
         ]
     )
-    client._head_ok = AsyncMock(side_effect=[False, True])
+    client._card_audio_available = AsyncMock(side_effect=[False, True])
 
     payload = await client.qq_music_card(song)
 
@@ -969,15 +1043,11 @@ async def test_qq_music_card_fills_meta_from_detail() -> None:
         "https://y.qq.com/music/photo_new/T002R300x300M000detail-album-mid.jpg?max_age=2592000"
     )
     client.get_qq_song_detail.assert_awaited_once_with("song-mid")
-    assert client._get_qq_vkey_batch.await_count == 2
-    assert client._get_qq_vkey_batch.await_args_list[0].args == (
-        ["C400detail-media-mid.m4a"],
-        "song-mid",
-    )
-    assert client._get_qq_vkey_batch.await_args_list[1].args == (
-        ["M500detail-media-mid.mp3"],
-        "song-mid",
-    )
+    assert [call.args for call in client._get_qq_vkey_batch.await_args_list] == [
+        (["C400detail-media-mid.m4a"], "song-mid"),
+        (["M500detail-media-mid.mp3"], "song-mid"),
+        (["M800detail-media-mid.mp3"], "song-mid"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1014,87 +1084,42 @@ async def test_qq_music_card_missing_album_mid_returns_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_qq_card_head_ok() -> None:
-    client = make_client()
-    client._qq_client = SimpleNamespace(
-        head=AsyncMock(return_value=SimpleNamespace(status_code=200))
-    )
-    assert await client._head_ok("https://example.test/a.m4a") is True
+@pytest.mark.parametrize(("status_code", "content_type", "length", "expected"), [
+    (200, "audio/mp4", "4096", True),
+    (200, "video/mp4", "4096", True),
+    (200, "application/octet-stream", "4096", True),
+    (200, "text/html; charset=utf-8", "4096", False),
+    (200, "audio/mp4", "0", False),
+    (204, "audio/mp4", None, False),
+    (302, "audio/mp4", "4096", False),
+    (403, "audio/mp4", "4096", False),
+])
+async def test_card_audio_available_without_credentials(
+    status_code: int, content_type: str, length: str | None, expected: bool,
+) -> None:
+    url = "https://example.test/track.m4a?vkey=offline-ticket"
 
-    client._qq_client.head.return_value = SimpleNamespace(status_code=403)
-    assert await client._head_ok("https://example.test/a.m4a") is False
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "HEAD" and str(request.url) == url
+        assert "Cookie" not in request.headers and "Referer" not in request.headers
+        headers = {"Content-Type": content_type}
+        if length is not None:
+            headers["Content-Length"] = length
+        if status_code == 302:
+            headers["Location"] = "/login"
+        return httpx.Response(status_code, headers=headers)
 
-    client._qq_client.head = AsyncMock(side_effect=RuntimeError("no route"))
-    assert await client._head_ok("https://example.test/a.m4a") is False
-
-
-@pytest.mark.asyncio
-async def test_napcat_send_message_to_group() -> None:
-    client = make_client()
-    client._napcat_client = SimpleNamespace(
-        post=AsyncMock(
-            return_value=FakeResponse({"status": "ok", "retcode": 0, "data": {"message_id": 123}})
-        )
-    )
-
-    ok, data = await client.napcat_send_message("[CQ:music,...]", group_id="657794518")
-
-    assert ok is True
-    assert data["data"]["message_id"] == 123
-    request_payload = client._napcat_client.post.await_args.kwargs["json"]
-    assert request_payload == {"group_id": 657794518, "message": "[CQ:music,...]"}
-
-
-@pytest.mark.asyncio
-async def test_napcat_send_message_to_private() -> None:
-    client = make_client()
-    client._napcat_client = SimpleNamespace(
-        post=AsyncMock(
-            return_value=FakeResponse({"status": "ok", "retcode": 0, "data": {"message_id": 456}})
-        )
-    )
-
-    ok, _ = await client.napcat_send_message("[CQ:music,...]", user_id="123456")
-
-    assert ok is True
-    request_payload = client._napcat_client.post.await_args.kwargs["json"]
-    assert request_payload == {"user_id": 123456, "message": "[CQ:music,...]"}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True,
+        cookies={"MUSIC_U": "configured-cookie"}, headers={"Referer": "https://example.test/"},
+    ) as client:
+        assert await MusicSearchClient._card_audio_available(client, url) is expected
 
 
 @pytest.mark.asyncio
-async def test_napcat_send_message_business_failure_returns_false() -> None:
-    client = make_client()
-    client._napcat_client = SimpleNamespace(
-        post=AsyncMock(
-            return_value=FakeResponse({"status": "failed", "retcode": 100, "message": "bad"})
-        )
-    )
+async def test_card_audio_available_handles_network_errors() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("unreachable", request=request)
 
-    ok, data = await client.napcat_send_message("[CQ:music,...]", group_id="1")
-
-    assert ok is False
-    assert data["retcode"] == 100
-
-
-@pytest.mark.asyncio
-async def test_napcat_send_message_without_client_returns_false() -> None:
-    client = make_client()
-
-    ok, data = await client.napcat_send_message("[CQ:music,...]", group_id="1")
-
-    assert ok is False
-    assert data == {}
-
-
-@pytest.mark.asyncio
-async def test_napcat_send_message_missing_target_returns_false() -> None:
-    client = make_client()
-    client._napcat_client = SimpleNamespace(post=AsyncMock())
-
-    ok, data = await client.napcat_send_message("[CQ:music,...]")
-
-    assert ok is False
-    assert data == {}
-    client._napcat_client.post.assert_not_awaited()
-
-
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert not await MusicSearchClient._card_audio_available(client, "https://example.test/track.mp3")

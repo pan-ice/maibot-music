@@ -44,6 +44,7 @@ async def _sources(
     (f"www.bilibili.com/video/{_BVID}/?p=2", ("bilibili", f"{_BVID}:2")),
     ("https://m.bilibili.com/video/av1234", ("bilibili", "av1234")),
     (f"https://m.kugou.com/share/song.html?hash={_KUGOU_HASH}&albumid=1", ("kugou", f"{_KUGOU_HASH}:1")),
+    (f"https://m.kugou.com/play/info?hash={_KUGOU_HASH.lower()}&album_id=42", ("kugou", f"{_KUGOU_HASH}:42")),
     ("https://www.kugou.com/song/cpzxud0.html", ("kugou", "slug:cpzxud0")),
     ("https://b23.tv/TQnzTG", ("bilibili_short", "TQnzTG")),
     ("https://t1.kugou.com/abc", ("kugou_short", "abc")),
@@ -104,6 +105,17 @@ async def test_kugou_search_builds_playable_site_identity() -> None:
     assert song.name == "歌曲"
     assert song.album_id == "42"
     assert public_song_page(song.platform, song.song_id) == f"https://www.kugou.com/song/#hash={_KUGOU_HASH}&album_id=42"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True])
+async def test_kugou_keeps_commas_in_individual_artist_names(structured: bool) -> None:
+    row = {"FileHash": _KUGOU_HASH, "SongName": "歌曲", "SingerName": "甲、Tyler, The Creator"}
+    if structured:
+        row.update(SingerName="甲, Tyler, The Creator", Singers=[{"name": "甲"}, {"name": "Tyler, The Creator"}])
+    async with _sources(lambda req: httpx.Response(200, json={"status": 1, "data": {"lists": [row]}})) as sources:
+        song, = await sources.search("歌曲", "kugou", 5)
+    assert song.artist_keys({}) == {"甲", "tyler, the creator"}
 
 
 @pytest.mark.asyncio
@@ -306,7 +318,7 @@ async def test_platform_aliases_work_in_command_and_tool(alias: str, platform: s
     search.assert_awaited_once_with("晴天", platform, limit=5)
 
     search.reset_mock()
-    await plugin.handle_search_music(query="晴天", platform=alias, stream_id="stream")
+    await plugin.handle_search_music(query="晴天", music_platform=alias, stream_id="stream")
     search.assert_awaited_once_with("晴天", platform, limit=5)
 
 @pytest.mark.asyncio
@@ -329,7 +341,7 @@ async def test_kugou_voice_without_cookie_reports_link_not_playback() -> None:
     song = SongInfo(f"{_KUGOU_HASH}:0", "测试歌曲", "", "", "kugou")
     plugin._api = SimpleNamespace(search=AsyncMock(return_value=[song]))
 
-    result = await plugin.handle_search_music(query="测试歌曲", platform="酷狗", stream_id="stream")
+    result = await plugin.handle_search_music(query="测试歌曲", music_platform="酷狗", stream_id="stream")
 
     plugin._api.search.assert_awaited_once_with("测试歌曲", "kugou", limit=5)
     assert "已发送酷狗音乐原站链接" in result["content"]
@@ -354,7 +366,7 @@ async def test_command_can_process_bilibili_url_without_auto_parse() -> None:
 async def test_bilibili_voice_sends_the_cached_m4a_reference(override: bool, delivered: bool) -> None:
     plugin = _plugin()
     music = plugin.config.music
-    music.play_mode = "link_card" if override else "voice"
+    music.play_mode = "card" if override else "voice"
     music.voice_source = "remote" if override else "local"
     plugin.config.bilibili.output_mode = "voice" if override else "inherit"
     url = "https://cdn.bilivideo.com/audio.m4s"
@@ -416,7 +428,7 @@ async def test_bilibili_voice_uses_only_playable_mirrors_of_the_selected_part(
     await plugin._start_audio_cache()
     try:
         if use_tool:
-            result = await plugin.handle_search_music(query=song.name, platform="B站", stream_id="stream")
+            result = await plugin.handle_search_music(query=song.name, music_platform="B站", stream_id="stream")
             receipt = result["content"]
             plugin.ctx.send.text.assert_not_awaited()
         else:
@@ -462,7 +474,7 @@ async def test_bilibili_media_override_starts_shared_cache(tmp_path: Path, outpu
 async def test_bilibili_video_mode_sends_video_or_reports_failure(use_tool: bool, has_mp4: bool) -> None:
     plugin = _plugin()
     plugin.config.bilibili.output_mode = "video"
-    plugin.config.music.play_mode = "link_card"
+    plugin.config.music.play_mode = "card"
     song_id = f"{_BVID}:2"
     song = SongInfo(song_id, "音乐视频", "", "", "bilibili")
     path = Path(f"bilibili_{_BVID}_2.mp4")
@@ -480,7 +492,7 @@ async def test_bilibili_video_mode_sends_video_or_reports_failure(use_tool: bool
     plugin.ctx.send.custom = AsyncMock(return_value=True)
 
     if use_tool:
-        result = await plugin.handle_search_music(query="音乐视频", platform="B站", stream_id="stream")
+        result = await plugin.handle_search_music(query="音乐视频", music_platform="B站", stream_id="stream")
         assert ("已发送B站视频" if has_mp4 else "未能发送B站视频") in result["content"]
         plugin.ctx.send.text.assert_not_awaited()
     else:
@@ -521,7 +533,7 @@ async def test_bilibili_playback_access_failure_explains_sessdata_without_sendin
     query = f"https://www.bilibili.com/video/{_BVID}/" if is_link else "音乐视频"
 
     if use_tool:
-        result = await plugin.handle_search_music(query=query, platform="B站", stream_id="stream")
+        result = await plugin.handle_search_music(query=query, music_platform="B站", stream_id="stream")
         assert reason in result["content"]
         plugin.ctx.send.text.assert_not_awaited()
     else:

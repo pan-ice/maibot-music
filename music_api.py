@@ -86,8 +86,8 @@ _QQ_HEADERS = {
     "Referer": "https://y.qq.com/",
 }
 
-# 直链优先 m4a(C400)，失败回退 mp3-128k(M500)
-_QQ_CARD_AUDIO_QUALITIES = (("C400", ".m4a"), ("M500", ".mp3"))
+# 直链按 m4a(C400)、mp3-128k(M500)、mp3-320k(M800) 的顺序尝试
+_QQ_CARD_AUDIO_QUALITIES = (("C400", ".m4a"), ("M500", ".mp3"), ("M800", ".mp3"))
 
 
 def _sanitize_response_value(value: Any) -> Any:
@@ -835,29 +835,33 @@ class MusicSearchClient:
         """获取 B 站公开投稿或指定分 P 的 MP4 地址。"""
         return await self._public_sources.bilibili_video_url(song_id)
 
-    async def _get_netease_song_url(self, song_id: str, *, mp3_only: bool = False) -> str | None:
+    async def _get_netease_song_url(
+        self, song_id: str, *, mp3_only: bool = False, full_track_only: bool = False
+    ) -> str | None:
         """获取网易云音乐歌曲的播放 URL。
 
         依次尝试：
         1. eapi /api/song/enhance/player/url (移动端加密接口，付费歌曲首选)
         2. /api/song/enhance/player/url (标准 Web 接口，有登录态可获取高音质)
-        3. /song/media/outer/url (直链重定向，兜底)
+        3. /song/media/outer/url (仅非完整音源模式允许使用的公开直链)
 
         Args:
             song_id: 歌曲数字 ID。
+            mp3_only: 是否请求适用于卡片或语音缓存的 MP3 音质。
+            full_track_only: 是否拒绝试听和未经授权接口确认的公开直链。
 
         Returns:
             音频 URL，获取失败返回 None。
         """
         # 1. eapi 加密接口 — 对免费和付费歌曲都更友好
         bitrate = 320000 if mp3_only else 999000
-        url = await self._get_netease_eapi_url(song_id, bitrate)
+        url = await self._get_netease_eapi_url(song_id, bitrate, full_track_only=full_track_only)
         if url:
             return url
 
         # 2. 标准 Web 接口
-        url = await self._get_netease_web_url(song_id, bitrate)
-        if url:
+        url = await self._get_netease_web_url(song_id, bitrate, full_track_only=full_track_only)
+        if url or full_track_only:
             return url
 
         # 3. 直链重定向兜底
@@ -867,7 +871,7 @@ class MusicSearchClient:
 
         return None
 
-    async def _get_netease_eapi_url(self, song_id: str, bitrate: int) -> str | None:
+    async def _get_netease_eapi_url(self, song_id: str, bitrate: int, *, full_track_only: bool = False) -> str | None:
         """通过 eapi 加密接口获取网易云歌曲播放 URL。
 
         eapi 是移动端接口，对付费/VIP 歌曲支持更好。
@@ -875,6 +879,8 @@ class MusicSearchClient:
 
         Args:
             song_id: 歌曲数字 ID。
+            bitrate: 请求的码率。
+            full_track_only: 是否拒绝返回试听地址。
 
         Returns:
             音频 URL，获取失败返回 None。
@@ -915,14 +921,17 @@ class MusicSearchClient:
             data = resp.json()
             logger.debug("网易云eapi响应: song_id=%s code=%s", song_id, data.get("code"))
             url_list = data.get("data", [])
-            if url_list and isinstance(url_list, list):
-                url = str(url_list[0].get("url", "") or "").strip()
+            if isinstance(url_list, list) and url_list and isinstance(entry := url_list[0], dict):
+                if full_track_only and entry.get("freeTrialInfo") is not None:
+                    logger.debug("网易云 EAPI 仅返回试听: song_id=%s", song_id)
+                    return None
+                url = str(entry.get("url") or "").strip()
                 if url:
                     return url
                 logger.debug(
                     "网易云eapi返回空URL: song_id=%s code=%s",
                     song_id,
-                    url_list[0].get("code"),
+                    entry.get("code"),
                 )
         except httpx.TimeoutException:
             logger.warning("网易云eapi获取播放URL超时: %s", song_id)
@@ -931,11 +940,13 @@ class MusicSearchClient:
 
         return None
 
-    async def _get_netease_web_url(self, song_id: str, bitrate: int) -> str | None:
+    async def _get_netease_web_url(self, song_id: str, bitrate: int, *, full_track_only: bool = False) -> str | None:
         """通过标准 Web 接口获取网易云歌曲播放 URL。
 
         Args:
             song_id: 歌曲数字 ID。
+            bitrate: 请求的码率。
+            full_track_only: 是否拒绝返回试听地址。
 
         Returns:
             音频 URL，获取失败返回 None。
@@ -954,14 +965,17 @@ class MusicSearchClient:
             data = resp.json()
             logger.debug("网易云标准接口响应: song_id=%s code=%s", song_id, data.get("code"))
             url_list = data.get("data", [])
-            if url_list and isinstance(url_list, list):
-                url = str(url_list[0].get("url", "") or "").strip()
+            if isinstance(url_list, list) and url_list and isinstance(entry := url_list[0], dict):
+                if full_track_only and entry.get("freeTrialInfo") is not None:
+                    logger.debug("网易云 Web 接口仅返回试听: song_id=%s", song_id)
+                    return None
+                url = str(entry.get("url") or "").strip()
                 if url:
                     return url
                 logger.debug(
                     "网易云标准接口返回空URL: song_id=%s code=%s",
                     song_id,
-                    url_list[0].get("code"),
+                    entry.get("code"),
                 )
         except httpx.TimeoutException:
             logger.warning("网易云音乐获取播放URL超时: %s", song_id)
@@ -980,20 +994,20 @@ class MusicSearchClient:
             音频 URL，获取失败返回 None。
         """
         try:
-            resp = await self._netease_client.get(
-                f"https://music.163.com/song/media/outer/url?id={song_id}.mp3",
+            async with self._netease_client.stream(
+                "GET", "https://music.163.com/song/media/outer/url", params={"id": f"{song_id}.mp3"},
                 follow_redirects=True,
-            )
-            final_url = str(resp.url)
-            logger.debug(
-                "网易云直链重定向: song_id=%s host=%s",
-                song_id,
-                urlparse(final_url).hostname or "",
-            )
-            if final_url and any(ext in final_url for ext in (".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac")):
-                return final_url
-        except Exception:
-            logger.debug("网易云音乐直链获取失败: %s", song_id)
+            ) as response:
+                mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                logger.debug("网易云直链探测: song_id=%s host=%s status=%s", song_id, response.url.host, response.status_code)
+                if response.status_code not in (200, 206) or response.headers.get("content-length") == "0":
+                    return None
+                audio_suffix = response.url.path.lower().endswith((".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac"))
+                binary_audio = mime in {"application/octet-stream", "binary/octet-stream"} and audio_suffix
+                if mime.startswith("audio/") or binary_audio:
+                    return str(response.url)
+        except httpx.RequestError as exc:
+            logger.debug("网易云音乐直链获取失败: song_id=%s error=%s", song_id, type(exc).__name__)
 
         return None
 
@@ -1191,7 +1205,7 @@ class MusicSearchClient:
         元数据与可播放直链全部由插件自解析：
         - 元数据与可播放直链走 musicu.fcg，无需登录态即可用于多数歌曲
           （若配置了 qq cookie，则同时享受账号权益）；
-        - 直链优先 m4a(C400)，失败回退 mp3-128k(M500)，取到后 HEAD 校验；
+        - 依次尝试 m4a、128 kbps MP3 和 320 kbps MP3，并确认直链不依赖登录凭证；
         - 直链不可用时返回 audio 为空串，调用方可区分无音源和信息不足；
         - 无法取得标题或封面时返回 None，调用方按发送失败处理。
 
@@ -1229,7 +1243,7 @@ class MusicSearchClient:
             # 缺少标题或封面（专辑 mid）时无法构卡
             return None
 
-        # 可播放直链：优先 C400(m4a)，失败回退 M500(mp3)，仅保留通过 HEAD 校验的地址
+        # 按音质顺序获取并验证同一首歌的可播放直链
         audio = ""
         resource_mid = media_id or song_id
         for prefix, ext in _QQ_CARD_AUDIO_QUALITIES:
@@ -1237,7 +1251,7 @@ class MusicSearchClient:
                 break
             filename = f"{prefix}{resource_mid}{ext}"
             candidate = await self._get_qq_vkey_batch([filename], song_id)
-            if candidate and await self._head_ok(candidate):
+            if candidate and await self._card_audio_available(self._qq_client, candidate):
                 audio = candidate
 
         return {
@@ -1284,22 +1298,14 @@ class MusicSearchClient:
             if isinstance(artist, dict) and isinstance(artist.get("name"), str) and artist["name"].strip()
         ) if isinstance(artists, list) else ""
 
-        audio = await self._get_netease_song_url(song.song_id, mp3_only=True)
-        if not audio or not split_http_url(audio):
+        audio = await self._get_netease_song_url(song.song_id, mp3_only=True, full_track_only=True)
+        if not audio or not await self._card_audio_available(self._netease_client, audio):
             audio = ""
-        else:
-            try:
-                check = await self._netease_client.head(audio, timeout=5.0)
-            except httpx.RequestError as exc:
-                raise MusicAPIResponseError(f"网易云播放地址校验失败：{type(exc).__name__}。") from exc
-            content_type = check.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-            if not check.is_success or not (content_type.startswith("audio/") or content_type == "application/octet-stream"):
-                audio = ""
 
         return {"type": "custom", "url": url, "title": title.strip(), "image": cover, "content": singer, "audio": audio}
 
     async def music_card_payload(self, song: SongInfo) -> Dict[str, str]:
-        """把可播卡的原站数据转换为各音乐源共用的 custom 请求。"""
+        """把可播卡的原站数据转换为适配器的自定义音乐段。"""
         if song.platform == "qq":
             source = await self.qq_music_card(song)
         elif song.platform == "163":
@@ -1307,37 +1313,37 @@ class MusicSearchClient:
         elif song.platform == "kugou":
             source = await self._kugou.music_card(song)
         else:
-            raise MusicPlatformUnavailable("该平台不提供可播卡，可用 link_card 模式发送原站跳转卡。")
+            raise MusicPlatformUnavailable("该平台不提供可播卡。")
         if source is None:
             raise MusicAPIResponseError("缺少生成卡片所需的标题或封面。")
         if not source["audio"]:
-            raise MusicPlatformUnavailable("该歌曲没有可用的播放地址，可用 link_card 模式发送原站跳转卡。")
+            raise MusicPlatformUnavailable("该歌曲没有可用的播放地址，无法生成可播卡。")
         return {
             "type": "custom",
             "url": source["url"],
             "audio": source["audio"],
             "title": source["title"],
             "image": source["image"],
-            "singer": source["content"],
+            "content": source["content"],
         }
 
-    async def _head_ok(self, url: str, timeout: float = 5.0) -> bool:
-        """HEAD 校验音频直链是否可用。
-
-        vkey 直链有时效，过期返回 403 等非 2xx；校验失败视为直链不可用。
-
-        Args:
-            url: 待校验的音频直链。
-            timeout: 单次校验超时（秒）。
-
-        Returns:
-            状态码为 2xx/3xx 返回 True，网络异常或状态码异常返回 False。
-        """
-        try:
-            resp = await self._qq_client.head(url, timeout=timeout)
-        except Exception:
+    @staticmethod
+    async def _card_audio_available(client: httpx.AsyncClient, url: str) -> bool:
+        """HEAD 检查直链在不带平台 Cookie 或 Referer 时能否返回音频。"""
+        parts = split_http_url(url)
+        if parts is None:
             return False
-        return 200 <= resp.status_code < 400
+        try:
+            request = httpx.Request("HEAD", url, extensions={"timeout": httpx.Timeout(5.0).as_dict()})
+            response = await client.send(request, auth=None, follow_redirects=False)
+        except (httpx.InvalidURL, httpx.RequestError):
+            return False
+        content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        return response.status_code == httpx.codes.OK and response.headers.get("Content-Length") != "0" and (
+            content_type.startswith("audio/")
+            or content_type == "application/octet-stream"
+            or (content_type == "video/mp4" and parts.path.lower().endswith(".m4a"))
+        )
 
     # ===== 辅助方法 =====
 
@@ -1373,66 +1379,3 @@ class MusicSearchClient:
             return None
 
         return data
-
-    # ===== OneBot HTTP 直连发送 =====
-
-    async def napcat_send_message(
-        self,
-        message: str | List[Dict[str, Any]],
-        *,
-        group_id: str = "",
-        user_id: str = "",
-    ) -> tuple[bool, dict[str, Any]]:
-        """通过 napcat.http_url 直接发送 OneBot 消息，保留原始消息段。
-
-        Args:
-            message: CQ 消息文本或 OneBot 段数组。
-            group_id: 目标群号（群聊，与 user_id 二选一）。
-            user_id: 目标 QQ 号（私聊，与 group_id 二选一）。
-
-        Returns:
-            (是否成功, OneBot 完整响应 dict)。
-        """
-        napcat_client = getattr(self, "_napcat_client", None)
-        if napcat_client is None:
-            logger.warning("OneBot HTTP API 未配置，无法直连发送（napcat.http_url 为空）")
-            return False, {}
-
-        if not message:
-            return False, {}
-
-        if group_id:
-            path = "/send_group_msg"
-            payload: dict[str, Any] = {"group_id": int(group_id), "message": message}
-        elif user_id:
-            path = "/send_private_msg"
-            payload = {"user_id": int(user_id), "message": message}
-        else:
-            logger.warning("OneBot 直连发送缺少目标群号/QQ号")
-            return False, {}
-
-        try:
-            resp = await napcat_client.post(path, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as exc:
-            logger.warning(
-                "OneBot 直连发送请求失败: path=%s error=%s",
-                path,
-                type(exc).__name__,
-            )
-            return False, {}
-
-        if not isinstance(data, dict):
-            logger.warning(
-                "OneBot 直连发送响应异常: path=%s type=%s",
-                path,
-                type(data).__name__,
-            )
-            return False, {}
-
-        ok = data.get("status") == "ok" or data.get("retcode") == 0
-        if not ok:
-            # 不回显可能含 vkey 或卡片签名 token 的响应内容，只记录业务码
-            logger.warning("OneBot 直连发送业务失败: path=%s retcode=%r", path, data.get("retcode"))
-        return ok, data

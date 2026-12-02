@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Event
 
 import asyncio
 import hashlib
@@ -47,7 +48,7 @@ async def test_caches_public_bilibili_audio_as_m4a(tmp_path: Path) -> None:
         path = await cache.get_or_download("bilibili", "BV1GJ411x7h7:2", "https://cdn.bilivideo.com/audio.m4s")
         assert path.suffix == ".m4a"
         assert path.read_bytes() == _M4A_DATA
-        assert cache.napcat_path(path) == "/shared/bilibili_BV1GJ411x7h7_2.m4a"
+        assert cache.napcat_path(path) == "/shared/bilibili_v2_BV1GJ411x7h7_2.m4a"
         await cache.release(path)
 
 
@@ -69,7 +70,7 @@ async def test_bilibili_video_cache_accepts_only_complete_mp4(tmp_path: Path, co
         if complete:
             path = await cache.get_or_download_bilibili_video("BV1GJ411x7h7:2", "https://cdn.bilivideo.com/video.mp4")
             assert path.read_bytes() == _MP4_DATA
-            assert cache.napcat_path(path) == "/shared/bilibili_BV1GJ411x7h7_2.mp4"
+            assert cache.napcat_path(path) == "/shared/bilibili_v2_BV1GJ411x7h7_2.mp4"
             await cache.release(path)
         else:
             with pytest.raises(AudioCacheError, match="未返回完整视频"):
@@ -433,6 +434,76 @@ class BlockingStream(httpx.AsyncByteStream):
         yield _MP3_FRAME
         self.started.set()
         await self.wait_forever.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_download", [False, True])
+async def test_cancelled_eviction_keeps_lock_until_worker_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_download: bool,
+) -> None:
+    cache = _build_cache(tmp_path, httpx.MockTransport(lambda request: httpx.Response(200, content=_MP3_DATA)))
+    existing = tmp_path / "163_old.mp3"
+    existing.write_bytes(_MP3_DATA)
+    entered, finish = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def evict(protected_path: Path | None = None) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert finish.wait(5)
+
+    monkeypatch.setattr(cache, "_enforce_size_limit_sync", evict)
+    task = asyncio.create_task(cache.get_or_download("163", "new", "https://example.test/new.mp3")
+                               if during_download else cache.enforce_size_limit())
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    contender = asyncio.create_task(cache.get_or_download("163", "old", "https://example.test/old.mp3"))
+    try:
+        await asyncio.sleep(0)
+        assert not task.done() and cache._state_lock.locked()
+        assert not contender.done()
+    finally:
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        path = await contender
+        await cache.release(path)
+        await cache._client.aclose()
+    assert path == existing and path.exists()
+    assert not cache._active_paths and not cache._download_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("video", [False, True])
+async def test_truncated_range_never_publishes_or_reuses_old_bilibili_cache(tmp_path: Path, video: bool) -> None:
+    media = _MP4_DATA if video else _M4A_DATA
+    legacy = tmp_path / ("bilibili_BV1GJ411x7h7_2.mp4" if video else "bilibili_BV1GJ411x7h7_2.m4a")
+    legacy.write_bytes(media)
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/backup":
+            return httpx.Response(200, content=media)
+        return httpx.Response(206, headers={"content-range": "bytes 0-999/1000", "content-length": "1000"}, content=media)
+
+    cache = _build_cache(tmp_path, httpx.MockTransport(handler))
+    try:
+        primary, backup = (f"https://edge.bilivideo.com/{name}" for name in ("primary", "backup"))
+        if video:
+            with pytest.raises(AudioCacheError, match="完整|长度"):
+                await cache.get_or_download_bilibili_video("BV1GJ411x7h7:2", primary)
+            assert paths == ["/primary"] and set(tmp_path.iterdir()) == {legacy}
+        else:
+            path = await cache.get_or_download("bilibili", "BV1GJ411x7h7:2", primary, backup)
+            assert path != legacy and path.read_bytes() == media and paths == ["/primary", "/backup"]
+            await cache.release(path)
+            assert await cache.get_or_download("bilibili", "BV1GJ411x7h7:2", primary) == path
+            assert paths == ["/primary", "/backup"]
+            await cache.release(path)
+    finally:
+        await cache._client.aclose()
 
 
 @pytest.mark.asyncio

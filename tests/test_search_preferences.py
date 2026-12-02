@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Dict, List, Literal, Tuple
 from unittest.mock import AsyncMock, Mock, call
 
+import asyncio
 import json
 
 import pytest
@@ -50,6 +51,113 @@ def music_plugin() -> MusicPlugin:
     )
     plugin._send_song = AsyncMock(return_value=True)
     return plugin
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", [False, "cancel", True])
+async def test_choice_uses_last_delivered_list_without_blocking_other_chats(
+    music_plugin: MusicPlugin, delivery: bool | str,
+) -> None:
+    previous, replacement = list(_SONGS[:2]), list(_SONGS[2:])
+    music_plugin._api.search.side_effect = [previous, replacement, previous]
+    assert (await music_plugin.handle_music_command(stream_id="one", text="/点歌 A"))[0]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def send_list(text: str, stream_id: str) -> bool:
+        if stream_id == "one":
+            entered.set()
+            await release.wait()
+        return bool(delivery) if stream_id == "one" else True
+
+    music_plugin.ctx.send.text.side_effect = send_list
+    listing = asyncio.create_task(music_plugin.handle_music_command(stream_id="one", text="/点歌 B"))
+    await asyncio.wait_for(entered.wait(), 2)
+    selection = asyncio.create_task(music_plugin.handle_select_command(stream_id="one", text="/选歌 1"))
+    try:
+        assert (await asyncio.wait_for(music_plugin.handle_music_command(stream_id="two", text="/点歌 A"), 2))[0]
+        await asyncio.sleep(0)
+        assert not selection.done()
+        if delivery == "cancel":
+            listing.cancel()
+    finally:
+        release.set()
+        result, selected = await asyncio.gather(listing, selection, return_exceptions=True)
+    if delivery == "cancel":
+        assert isinstance(result, asyncio.CancelledError)
+    else:
+        assert result[0] is delivery
+    assert selected[0]
+    expected = replacement if delivery is True else previous
+    music_plugin._send_song.assert_awaited_once_with(expected[0], "one", silent=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [("未知歌手",), ("Unknown Artist",), ("甲", "Unknown Artist")])
+async def test_placeholder_artist_cannot_authorize_a_replacement(music_plugin: MusicPlugin, names: Tuple[str, ...]) -> None:
+    selected = SongInfo("1", "同名", "、".join(names), "", "163", artist_names=names)
+    alternate = SongInfo("2", selected.name, selected.artists, "", "163")
+    music_plugin._api.search.return_value = [selected, alternate]
+    music_plugin._send_song.side_effect = [False, True]
+    response = await music_plugin.handle_search_music(query=selected.name, stream_id="one")
+    assert "未能发送" in response["content"]
+    music_plugin._send_song.assert_awaited_once_with(selected, "one", silent=True)
+    music_plugin._api.search.assert_awaited_once()
+    assert alternate.work_key() is None and selected.work_key() is None
+
+
+@pytest.mark.asyncio
+async def test_source_switch_widens_title_on_original_platform_and_ranks_owned_album(music_plugin: MusicPlugin) -> None:
+    music = music_plugin.config.music
+    music.platform_priority = ["163", "qq"]
+    music.search_limit, music.search_sort_strategy = 1, "album"
+    first, unknown, unowned, owned = [SongInfo(key, "同名", "歌手", key, "163") for key in ("first", "unknown", "unowned", "owned")]
+    music_plugin._api.search.side_effect = [[first], [first], [unknown, unowned, owned, first]]
+    music_plugin._api.get_album_ownership.return_value = {"owned": AlbumOwnership.OWNED, "unowned": AlbumOwnership.UNOWNED}
+    music_plugin._send_song.side_effect = [False, True]
+    response = await music_plugin.handle_search_music(query="同名", stream_id="one")
+    assert response["content"] == f"已发送网易云音乐可播卡：{owned.display()}"
+    assert music_plugin._api.search.await_args_list == [
+        call("同名", "163", limit=1), call("同名 歌手", "163", limit=5), call("同名", "163", limit=5),
+    ]
+    assert music_plugin._send_song.await_args_list == [call(first, "one", silent=True), call(owned, "one", silent=True)]
+
+
+@pytest.mark.asyncio
+async def test_single_word_original_suffix_respects_the_word_boundary(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.search_sort_strategy = "original"
+    cover, original, other = [SongInfo(str(index), title, "歌手", "", "163") for index, title in enumerate(
+        ("晴天 (Cover)", "晴天 Original", "晴天Original"),
+    )]
+    music_plugin._api.search.return_value = [other, cover, original]
+    await music_plugin.handle_search_music(query="晴天", stream_id="one")
+    music_plugin._send_song.assert_awaited_once_with(original, "one", silent=True)
+
+
+@pytest.mark.asyncio
+async def test_host_chat_platform_is_not_a_music_platform_request(music_plugin: MusicPlugin) -> None:
+    await music_plugin.handle_search_music(query="晴天", platform="qq", chat_id="one", stream_id="one")
+    music_plugin._api.search.assert_awaited_once_with("晴天", "163", limit=5)
+
+
+@pytest.mark.asyncio
+async def test_explicit_full_title_is_not_shortened_to_a_version_hint(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.search_sort_strategy = "original"
+    shorter, requested = [SongInfo(title, title, "artist", "", "163") for title in ("Long", "Long Live")]
+    music_plugin._api.search.return_value = [shorter, requested]
+    await music_plugin.handle_search_music(query="Long Live", stream_id="one")
+    music_plugin._send_song.assert_awaited_once_with(requested, "one", silent=True)
+
+
+@pytest.mark.asyncio
+async def test_album_replacement_uses_evidence_from_both_platform_queries(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.search_sort_strategy = "album"
+    first, unknown, unowned, owned = [SongInfo(key, "同名", "歌手", key, "163") for key in ("首选", "未知", "未购", "已购")]
+    music_plugin._api.search.side_effect = [[first, unowned], [first, unknown], [unowned, owned]]
+    music_plugin._api.get_album_ownership.side_effect = [{}, {}, {unowned.song_id: AlbumOwnership.UNOWNED,
+                                                                owned.song_id: AlbumOwnership.OWNED}]
+    music_plugin._send_song.side_effect = [False, False, True]
+    await music_plugin.handle_search_music(query="关键词", stream_id="one")
+    assert music_plugin._send_song.await_args_list == [call(song, "one", silent=True) for song in (first, owned, unknown)]
 
 
 @pytest.mark.asyncio
@@ -218,12 +326,12 @@ def test_song_sort_strategy_is_a_localized_webui_select() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("output_mode", "play_mode", "filter_results"), [
     ("voice", "card", True), ("video", "card", True), ("inherit", "voice", True),
-    ("inherit", "card", False), ("inherit", "link_card", False),
+    ("inherit", "card", False),
 ])
 async def test_bilibili_permission_filter_only_applies_to_media_candidates(
     music_plugin: MusicPlugin,
     output_mode: Literal["voice", "video", "inherit"],
-    play_mode: Literal["voice", "card", "link_card"],
+    play_mode: Literal["voice", "card"],
     filter_results: bool,
 ) -> None:
     music_plugin.config.bilibili.output_mode = output_mode
@@ -381,6 +489,7 @@ async def test_llm_tool_does_not_retry_other_songs_when_selected_song_fails(musi
     music_plugin._send_song.assert_awaited_once_with(_SONGS[1], "stream", silent=True)
     assert music_plugin._api.search.await_args_list == [
         call("测试歌曲", "163", limit=5), call(f"{_SONGS[1].name} {_SONGS[1].artists}", "163", limit=5),
+        call(_SONGS[1].name, "163", limit=5),
     ]
 
 
@@ -391,7 +500,7 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
     config["music"] = {"default_platform": "qq"}
     config["plugin"]["config_version"] = "1.11.0"
     config["qishui"] = {"search_api_key": "other-token"}
-    config["card_sign"]["token"] = config["napcat"]["http_token"] = "other-token"
+    config["napcat"]["http_token"] = "other-token"
 
     for music_u, uin, key, kugou_login, sessdata, eligible in [
         ("  ", "10001", "", "  ", "  ", []), ("expired", "", "key-only", "", "", ["163"]),
@@ -415,7 +524,7 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
         assert field["disabled"] is (not eligible)
 
     assert list(sections) == sorted(sections, key=lambda name: sections[name]["order"]) == [
-        "plugin", "music", "netease", "qq", "kugou", "bilibili", "card_sign", "napcat",
+        "plugin", "music", "netease", "qq", "kugou", "bilibili", "napcat",
     ]
     assert field["i18n"]["zh-CN"]["choice:qq"] == "QQ 音乐"
     assert field["i18n"]["zh-CN"]["choice:kugou"] == "酷狗音乐"
@@ -474,7 +583,7 @@ def test_priority_rejects_ineligible_platforms_without_exposing_credentials(
     config.update(
         music={"platform_priority": priority}, qq={"uin": uin, "qqmusic_key": key},
         kugou={"kg_mid": "test-secret", "kg_dfid": "test-secret"},
-        netease={"MUSIC_U": music_u, "csrf_token": "test-secret"}, card_sign={"token": "test-secret"},
+        netease={"MUSIC_U": music_u, "csrf_token": "test-secret"},
     )
     with pytest.raises(ValueError, match=reason) as error:
         plugin.normalize_plugin_config(config)
@@ -544,7 +653,7 @@ async def test_failed_selection_exhausts_exact_local_sources_then_tries_exact_cr
     studio = SongInfo("5", "晴天", selected.artists, "", "qq")
     initial = [cover, selected] if entry == "manual" or music.llm_select_song else [selected, cover]
     music_plugin._api.search.side_effect = [
-        [*initial, cached, cached], [selected, cached, studio, local],
+        [*initial, cached, cached], [selected, cached, studio, local], [selected, local],
         [SongInfo("6", selected.name, "", "", "163"), SongInfo("7", selected.name, "Alice", "", "163"), remote],
     ]
     music_plugin._send_song.side_effect = [False, False, False, True]
@@ -560,7 +669,7 @@ async def test_failed_selection_exhausts_exact_local_sources_then_tries_exact_cr
 
     exact = f"{selected.name} {selected.artists}"
     assert music_plugin._api.search.await_args_list == [
-        call("演唱会", "qq", limit=5), call(exact, "qq", limit=5), call(exact, "163", limit=5),
+        call("演唱会", "qq", limit=5), call(exact, "qq", limit=5), call(selected.name, "qq", limit=5), call(exact, "163", limit=5),
     ]
     assert music_plugin._send_song.await_args_list == [
         call(song, "stream", silent=True) for song in (selected, cached, local, remote)
@@ -581,11 +690,11 @@ async def test_does_not_switch_outside_scope_or_repeat_an_identical_search(
     music_plugin._send_song.return_value = False
 
     result = await music_plugin.handle_search_music(
-        query="晴天 原唱", platform="QQ" if explicit else "", stream_id="stream",
+        query="晴天 原唱", music_platform="QQ" if explicit else "", stream_id="stream",
     )
 
     assert "未能发送QQ音乐可播卡" in result["content"] and "未找到" not in result["content"]
-    music_plugin._api.search.assert_awaited_once_with("晴天 原唱", "qq", limit=5)
+    assert music_plugin._api.search.await_args_list == [call("晴天 原唱", "qq", limit=5), call("晴天", "qq", limit=5)]
     music_plugin._send_song.assert_awaited_once_with(song, "stream", silent=True)
 
 

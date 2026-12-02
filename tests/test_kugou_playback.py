@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, Literal
 from unittest.mock import AsyncMock, Mock
 
 import json
@@ -50,6 +50,10 @@ async def test_direct_http_playback_and_cookie_scope(identity: str) -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), cookies={"tracker": "private"}) as client:
         result = await KugouPlayback(client, {**_COOKIES, "analytics": "ignored"}).resolve(identity)
     assert (result.song_id, result.url) == (_SONG.song_id, _URL)
+    assert result.page_url == (
+        "https://m.kugou.com/mixsong/mix120.html" if identity.startswith("mixsong:")
+        else f"https://m.kugou.com/play/info?hash={_HASH}&album_id=42"
+    )
     assert "private-ticket" not in repr(result)
     assert hosts == (["www.kugou.com"] if identity.startswith(("slug:", "mixsong:")) else []) + ["m.kugou.com"]
 
@@ -132,14 +136,15 @@ def test_cookie_errors_do_not_expose_values(name: str, value: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_tool", [False, True])
 @pytest.mark.parametrize("share_link", [False, True])
-async def test_command_and_tool_recheck_entitlement_before_using_cache(
-    monkeypatch: pytest.MonkeyPatch, use_tool: bool, share_link: bool,
+@pytest.mark.parametrize("voice_source", ["local", "remote"])
+async def test_command_and_tool_recheck_entitlement_and_use_configured_voice_source(
+    monkeypatch: pytest.MonkeyPatch, use_tool: bool, share_link: bool, voice_source: Literal["local", "remote"],
 ) -> None:
     plugin = MusicPlugin()
     plugin._plugin_config_instance = MusicPluginConfig()
     plugin.config.kugou.KuGoo = _COOKIES["KuGoo"]
     plugin.config.music.play_mode = "voice"
-    plugin.config.music.voice_source = "remote"
+    plugin.config.music.voice_source = voice_source
     plugin._ctx = SimpleNamespace(send=SimpleNamespace(text=AsyncMock(return_value=True),
                                                        custom=AsyncMock(return_value=True)), logger=Mock())
     path = Path("cache/authorized.mp3")
@@ -149,31 +154,39 @@ async def test_command_and_tool_recheck_entitlement_before_using_cache(
     api = plugin._get_api()
     search = AsyncMock(return_value=[_SONG])
     monkeypatch.setattr(api, "search", search)
-    responses = iter([_info(), _info(status=0, error="需要付费")])
+    responses = iter([_info(), _info(status=0, error="需要付费"), _info(is_free_part=1)])
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "www.kugou.com":
             return httpx.Response(200, text=_page())
+        assert request.url.host == "m.kugou.com"
         return httpx.Response(200, json=next(responses))
 
     query = "https://www.kugou.com/mixsong/mix120.html" if share_link else _SONG.name
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             monkeypatch.setattr(api, "_kugou", KugouPlayback(client, _COOKIES))
-            for allowed in (True, False):
+            for expected in ("已发送酷狗音乐音频", "需要付费", "试听"):
                 if use_tool:
-                    receipt = await plugin.handle_search_music(query=query, platform="酷狗", stream_id="stream")
-                    assert ("已发送酷狗音乐音频" if allowed else "需要付费") in receipt["content"]
+                    receipt = await plugin.handle_search_music(query=query, music_platform="酷狗", stream_id="stream")
+                    assert expected in receipt["content"]
                 else:
                     sent, _, _ = await plugin.handle_music_command(stream_id="stream", text=f"/点歌 酷狗 {query}")
-                    assert sent is allowed
-        cache.get_or_download.assert_awaited_once_with("kugou", _SONG.song_id, _URL)
-        cache.release.assert_awaited_once_with(path)
-        plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": "/shared/song.mp3"}, "stream")
+                    assert sent is (expected == "已发送酷狗音乐音频")
+                    if not sent:
+                        assert expected in plugin.ctx.send.text.await_args.args[0]
+        if voice_source == "local":
+            cache.get_or_download.assert_awaited_once_with("kugou", _SONG.song_id, _URL)
+            cache.release.assert_awaited_once_with(path)
+            reference = "/shared/song.mp3"
+        else:
+            cache.get_or_download.assert_not_awaited()
+            cache.napcat_path.assert_not_called()
+            cache.release.assert_not_awaited()
+            reference = _URL
+        plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": reference}, "stream")
         if use_tool:
             plugin.ctx.send.text.assert_not_awaited()
-        else:
-            assert "需要付费" in plugin.ctx.send.text.await_args.args[0]
         if share_link:
             search.assert_not_awaited()
     finally:
@@ -182,24 +195,51 @@ async def test_command_and_tool_recheck_entitlement_before_using_cache(
 
 
 @pytest.mark.asyncio
-async def test_kugou_voice_starts_cache_without_changing_other_send_modes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("voice_source", ["local", "remote"])
+async def test_kugou_voice_initializes_cache_only_in_local_mode(
+    tmp_path: Path, voice_source: Literal["local", "remote"],
+) -> None:
     plugin = MusicPlugin()
     plugin._plugin_config_instance = MusicPluginConfig()
     plugin.config.kugou.KuGoo = _COOKIES["KuGoo"]
     assert plugin._send_mode(_SONG) == "card"
-    plugin.config.music.play_mode = "link_card"
-    assert plugin._send_mode(_SONG) == "link_card"
     plugin.config.music.play_mode = "voice"
-    plugin.config.music.voice_source = "remote"
-    plugin.config.music.cache_storage_dir = str(tmp_path / "cache")
+    plugin.config.music.voice_source = voice_source
+    cache_dir = tmp_path / "cache"
+    plugin.config.music.cache_storage_dir = str(cache_dir)
     try:
         await plugin._start_audio_cache()
-        assert plugin._audio_cache is not None
+        assert (plugin._audio_cache is not None) is (voice_source == "local")
+        assert cache_dir.exists() is (voice_source == "local")
         assert plugin._send_mode(_SONG) == "voice"
         plugin.config.kugou.KuGoo = ""
         assert plugin._send_mode(_SONG) == "original_page"
     finally:
         await plugin._stop_audio_cache()
+
+
+@pytest.mark.asyncio
+async def test_kugou_remote_send_rejection_reports_failure_without_using_cache() -> None:
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = MusicPluginConfig.model_validate({
+        "music": {"play_mode": "voice", "voice_source": "remote"},
+        "kugou": _COOKIES,
+    })
+    plugin._ctx = SimpleNamespace(send=SimpleNamespace(text=AsyncMock(return_value=True),
+                                                       custom=AsyncMock(return_value=False)), logger=Mock())
+    source = SimpleNamespace(song_id=_SONG.song_id, url=_URL)
+    plugin._api = SimpleNamespace(get_kugou_audio=AsyncMock(return_value=source))
+    cache = SimpleNamespace(get_or_download=AsyncMock(), release=AsyncMock())
+    plugin._audio_cache = cache
+
+    assert not await plugin._send_song(_SONG, "stream")
+
+    plugin.ctx.send.custom.assert_awaited_once_with("voiceurl", {"url": _URL}, "stream")
+    plugin.ctx.send.text.assert_awaited_once()
+    assert "酷狗远程语音发送失败" in plugin.ctx.send.text.await_args.args[0]
+    assert "private-ticket" not in plugin.ctx.send.text.await_args.args[0]
+    cache.get_or_download.assert_not_awaited()
+    cache.release.assert_not_awaited()
 
 
 @pytest.mark.asyncio

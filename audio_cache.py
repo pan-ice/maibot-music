@@ -41,7 +41,7 @@ _MEDIA_DOWNLOAD_HEADERS = {
         "User-Agent": _DOWNLOAD_USER_AGENT,
         "Referer": "https://y.qq.com/",
     },
-    "bilibili": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Range": "bytes=0-"},
+    "bilibili": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Range": "bytes=0-", "Accept-Encoding": "identity"},
     "kugou": {"User-Agent": _PUBLIC_DOWNLOAD_USER_AGENT, "Referer": "https://www.kugou.com/"},
 }
 _SAFE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9_-]+")
@@ -60,7 +60,12 @@ async def _run_disk_io(
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        await worker
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        worker.result()
         raise
 
 
@@ -121,7 +126,7 @@ class MusicAudioCache:
 
     async def initialize(self) -> None:
         """创建缓存目录并清理过期文件和残留临时文件。"""
-        await asyncio.to_thread(self.storage_dir.mkdir, parents=True, exist_ok=True)
+        await _run_disk_io(self.storage_dir.mkdir, parents=True, exist_ok=True)
         await self.cleanup()
 
     async def close(self) -> None:
@@ -153,7 +158,8 @@ class MusicAudioCache:
     async def _get_or_download(
         self, platform: str, song_id: str, url: str, media_format: _MediaFormat, backup_urls: Tuple[str, ...] = (),
     ) -> Path:
-        cache_key = f"{self._build_cache_key(platform, song_id)}.{media_format}"
+        namespace = "bilibili_v2" if platform == "bilibili" else platform
+        cache_key = f"{self._build_cache_key(namespace, song_id)}.{media_format}"
         target_path = self.storage_dir / cache_key
         download_state = await self._acquire_download_state(cache_key)
 
@@ -161,13 +167,13 @@ class MusicAudioCache:
             async with download_state.lock:
                 target_key = target_path.absolute()
                 async with self._state_lock:
-                    if await asyncio.to_thread(target_path.is_symlink):
-                        await asyncio.to_thread(target_path.unlink)
-                    cache_hit = platform != "kugou" and await asyncio.to_thread(
+                    if await _run_disk_io(target_path.is_symlink):
+                        await _run_disk_io(target_path.unlink)
+                    cache_hit = platform != "kugou" and await _run_disk_io(
                         self._is_valid_cache_file, target_path, media_format,
                     )
                     if cache_hit:
-                        await asyncio.to_thread(os.utime, target_path, None)
+                        await _run_disk_io(os.utime, target_path, None)
                     self._active_paths[target_key] = self._active_paths.get(target_key, 0) + 1
 
                 if cache_hit:
@@ -178,8 +184,7 @@ class MusicAudioCache:
                         await self._download_bilibili_audio(song_id, (url, *backup_urls), target_path)
                     else:
                         await self._download(platform, song_id, url, target_path, media_format)
-                    async with self._state_lock:
-                        await asyncio.to_thread(self._enforce_size_limit_sync, target_path)
+                    await self.enforce_size_limit(target_path)
                     return target_path
                 except BaseException:
                     await self.release(target_path)
@@ -219,19 +224,14 @@ class MusicAudioCache:
     async def cleanup(self) -> None:
         """删除过期缓存、残留临时文件，并执行容量淘汰。"""
         async with self._state_lock:
-            cleanup_worker = asyncio.create_task(asyncio.to_thread(self._cleanup_sync))
-            try:
-                await asyncio.shield(cleanup_worker)
-            except asyncio.CancelledError:
-                # to_thread 的工作线程不会随协程取消而停止，必须等待实际清理完成，
-                # 避免旧缓存实例在热更新后继续删除新实例正在使用的文件。
-                await cleanup_worker
-                raise
+            # to_thread 的工作线程不会随协程取消而停止，必须等待实际清理完成，
+            # 避免旧缓存实例在热更新后继续删除新实例正在使用的文件。
+            await _run_disk_io(self._cleanup_sync)
 
     async def enforce_size_limit(self, protected_path: Path | None = None) -> None:
         """缓存超过容量上限时按最近访问时间淘汰。"""
         async with self._state_lock:
-            await asyncio.to_thread(self._enforce_size_limit_sync, protected_path)
+            await _run_disk_io(self._enforce_size_limit_sync, protected_path)
 
     @asynccontextmanager
     async def _open_media_stream(
@@ -274,7 +274,7 @@ class MusicAudioCache:
         media_label = "视频" if media_format == "mp4" else "音频"
         expected_hash = song_id.partition(":")[0].lower() if platform == "kugou" else ""
         temp_path = target_path.with_suffix(f".{media_format}.part")
-        await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+        await _run_disk_io(temp_path.unlink, missing_ok=True)
         headers = _MEDIA_DOWNLOAD_HEADERS.get(platform, {})
         if platform == "bilibili":
             referer = public_song_page(platform, song_id)
@@ -287,12 +287,17 @@ class MusicAudioCache:
                 if is_public_media and not response.is_success:
                     raise _MediaCDNError(f"{media_label} CDN 请求失败: HTTP {response.status_code}")
                 response.raise_for_status()
+                expected_length = None
+                identity = response.headers.get("content-encoding", "identity").strip().lower() == "identity"
                 if is_public_media and response.status_code == 206:
                     content_range = response.headers.get("content-range", "")
                     requested_range = re.fullmatch(r"bytes 0-([0-9]+)/([0-9]+)", content_range)
-                    if not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
+                    if not identity or not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
                         media_item = "视频" if media_format == "mp4" else "音轨"
                         raise _MediaCDNError(f"{media_label} CDN 未返回完整{media_item}")
+                    expected_length = int(requested_range[2])
+                    if expected_length > self.max_file_size_bytes:
+                        raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type and content_type not in _MEDIA_CONTENT_TYPES[media_format]:
                     raise _MediaCDNError(f"{media_label}响应不是 {media_format.upper()} 媒体")
@@ -303,13 +308,17 @@ class MusicAudioCache:
                         declared_size = int(content_length)
                     except ValueError as exc:
                         raise _MediaCDNError(f"{media_label}响应的 Content-Length 无效") from exc
+                    if declared_size < 0 or (expected_length is not None and expected_length != declared_size):
+                        raise _MediaCDNError(f"{media_label} CDN 响应长度不一致")
                     if declared_size > self.max_file_size_bytes:
                         raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
-                    if (expected_hash and response.headers.get("etag", "").lower() == f'"{expected_hash}"'
-                            and await asyncio.to_thread(
+                    if identity:
+                        expected_length = declared_size
+                    if (identity and expected_hash and response.headers.get("etag", "").lower() == f'"{expected_hash}"'
+                            and await _run_disk_io(
                                 self._verified_kugou_cache, target_path, media_format, declared_size, expected_hash,
                             )):
-                        await asyncio.to_thread(os.utime, target_path, None)
+                        await _run_disk_io(os.utime, target_path, None)
                         return
 
                 total_size = 0
@@ -329,14 +338,16 @@ class MusicAudioCache:
                 finally:
                     await _run_disk_io(resources.close)
 
+            if expected_length is not None and total_size != expected_length:
+                raise _MediaCDNError(f"{media_label} CDN 响应长度不一致：实际 {total_size}，预期 {expected_length}")
             if digest is not None and digest.hexdigest() != expected_hash:
                 raise AudioCacheError("酷狗返回的音频与所选整曲文件不一致（可能是试听），未发送")
-            if total_size == 0 or not await asyncio.to_thread(self._is_valid_cache_file, temp_path, media_format):
+            if total_size == 0 or not await _run_disk_io(self._is_valid_cache_file, temp_path, media_format):
                 raise _MediaCDNError(f"下载内容不是有效的 {media_format.upper()} 文件")
 
-            await asyncio.to_thread(temp_path.replace, target_path)
+            await _run_disk_io(temp_path.replace, target_path)
         except BaseException:
-            await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+            await _run_disk_io(temp_path.unlink, missing_ok=True)
             raise
 
     @classmethod

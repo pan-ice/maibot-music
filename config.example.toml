@@ -1,6 +1,6 @@
 [plugin]
 enabled = true
-config_version = "1.23.0"
+config_version = "1.25.0"
 
 [music]
 platform_priority = []   # 示例：["qq", "163"]；仅可加入已填写 Cookie 的平台，未加入的不自动搜索
@@ -15,7 +15,7 @@ artist_aliases = []   # 示例：[{name = "常用署名", aliases = ["英文名"
 fuzzy_artist_matching = true
 auto_select_first = false   # 多首结果时跳过选歌阶段，直接发送第一首
 llm_select_song = false
-play_mode = "card"   # voice(语音) / card(音乐可播卡，B 站跟随时发原站链接) / link_card(图文跳转卡)
+play_mode = "card"   # voice（语音）/ card（卡片）
 voice_source = "local"   # 语音来源: local(本地缓存) 或 remote(远程URL)
 cache_storage_dir = "/root/maimai/MaiBot/data/music_cache"   # MaiBot 写入目录
 cache_napcat_dir = "/app/music_cache"   # NapCat 进程可见的读取目录
@@ -42,11 +42,6 @@ kg_dfid = ""  # 可选，只填同一浏览器中 kg_dfid 的值
 sessdata = ""  # B 站 Cookie 中的 SESSDATA；充电专属须使用已有观看权的账号
 output_mode = "inherit"
 
-[card_sign]
-url = ""               # 共用的可信卡片签名接口完整 HTTP(S) 地址，QQ 音乐和酷狗可播卡必填
-token = ""             # 签名接口的 Bearer Token；未启用鉴权可留空
-sign_link_cards = false  # 仅在签名接口支持 type=ark 时开启图文跳转卡签名
-
 [napcat]
-http_url = "http://127.0.0.1:9999"   # NapCat 或 SnowLuma 的 OneBot HTTP 地址，用于读取原始消息和发送卡片
+http_url = "http://127.0.0.1:9999"   # NapCat 或 SnowLuma 的 OneBot HTTP 地址，仅用于读取收到的原始消息
 http_token = ""                      # OneBot HTTP 访问令牌（未启用鉴权可留空）

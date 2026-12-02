@@ -25,7 +25,7 @@ _VERSION_LABELS = {
 }
 _LABELS = "|".join(map(re.escape, _VERSION_LABELS))
 _SUFFIXES = "|".join(re.escape(label) for label in _VERSION_LABELS if label.endswith("版"))
-_WORD_SUFFIXES = "|".join(re.escape(label) for label in _VERSION_LABELS if " " in label)
+_WORD_SUFFIXES = "|".join(re.escape(label) for label in _VERSION_LABELS if label.isascii())
 _TITLE_VERSION = re.compile(
     rf"\(\s*(?:{_LABELS})\s*\)|\[\s*(?:{_LABELS})\s*\]|【\s*(?:{_LABELS})\s*】"
     rf"|(?:\s*[-–—]\s*(?:{_LABELS})|\s+(?:{_WORD_SUFFIXES})|(?:{_SUFFIXES}))$"
@@ -70,6 +70,9 @@ def song_strategy_rank(
     title, versions = _title_and_versions(song.name)
     album = normalized_song_text(song.album)
     query = normalized_song_text(query)
+    full_title = normalized_song_text(song.name)
+    if versions and _find_phrase(query, full_title):
+        title = full_title
     title_match = _find_phrase(query, title)
     qualifiers = f"{query[: title_match.start()]} {query[title_match.end() :]}" if title_match else query
     credits = song.artist_keys(aliases)

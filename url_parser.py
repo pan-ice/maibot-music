@@ -105,7 +105,7 @@ def parse_music_url(url: str) -> Tuple[str, str] | None:
         if slug:
             kind = "slug" if slug.group(1) == "song" else "mixsong"
             return "kugou", f"{kind}:{slug.group(2)}"
-        if path in {"/song", "/share/song.html"}:
+        if path in {"/song", "/share/song.html"} or (host == "m.kugou.com" and path == "/play/info"):
             fields = {name.lower(): values[0] for name, values in {**query, **parse_qs(parts.fragment)}.items()}
             audio_hash = fields.get("hash", "")
             album_id = fields.get("album_id", fields.get("albumid", "0"))

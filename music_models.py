@@ -9,6 +9,10 @@ from unicodedata import normalize
 
 import re
 
+_UNKNOWN_CREDITS = frozenset({
+    "未知", "未知歌手", "未知艺人", "未知藝人", "未知艺术家", "未知藝術家", "佚名", "unknown", "unknown artist",
+})
+
 
 def normalized_song_text(value: str) -> str:
     return " ".join(normalize("NFKC", value).casefold().split())
@@ -62,9 +66,11 @@ class SongInfo:
 
     def artist_keys(self, aliases: Mapping[str, str]) -> FrozenSet[str]:
         """优先使用平台的逐人署名，避免把艺名里的逗号当作分隔符。"""
-        names = self.artist_names or re.split("[,、]", normalize("NFKC", self.artists))
+        separator = "、" if self.platform == "kugou" else "[,、]"
+        names = self.artist_names or re.split(separator, normalize("NFKC", self.artists))
         keys = {normalized_song_text(name) for name in names} - {""}
-        return frozenset(aliases.get(name, name) for name in keys)
+        canonical = frozenset(aliases.get(name, name) for name in keys)
+        return canonical if keys.isdisjoint(_UNKNOWN_CREDITS) and canonical.isdisjoint(_UNKNOWN_CREDITS) else frozenset()
 
     def work_key(self, aliases: Mapping[str, str] | None = None) -> Tuple[str, FrozenSet[str]] | None:
         """按完整歌名和全部署名识别作品，保留歌名中的版本标记。"""

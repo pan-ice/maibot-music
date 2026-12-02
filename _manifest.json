@@ -1,7 +1,8 @@
 {
   "manifest_version": 2,
   "id": "github.pan-ice.music",
-  "version": "1.9.1",
+  "version": "1.9.2",
+  "plugin_type": "media",
   "name": "音乐插件",
   "description": "搜索点歌、解析音乐链接，支持网易云、QQ音乐、B站和酷狗",
   "author": {
@@ -13,13 +14,19 @@
     "repository": "https://github.com/pan-ice/maibot-music",
     "issues": "https://github.com/pan-ice/maibot-music/issues"
   },
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "icon-square.png"
+    }
+  },
   "host_application": {
     "min_version": "1.0.9",
-    "max_version": "1.99.99"
+    "max_version": "1.4.99"
   },
   "sdk": {
-    "min_version": "2.5.1",
-    "max_version": "2.99.99"
+    "min_version": "2.6.0",
+    "max_version": "2.23.99"
   },
   "dependencies": [
     {

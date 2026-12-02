@@ -60,6 +60,7 @@ class _Recording:
     file_hash: str
     album_id: str
     mix_id: str = ""
+    mix_slug: str = ""
 
     @classmethod
     def from_share(cls, html: bytes, kind: str, slug: str) -> _Recording:
@@ -76,9 +77,9 @@ class _Recording:
         if (not _FILE_HASH.fullmatch(file_hash) or not re.fullmatch(r"[0-9]+", album_id)
                 or (kind == "mixsong" and track.get("encode_album_audio_id") != slug)):
             raise MusicPlaybackError("酷狗分享页未确认链接对应的专辑曲目。")
-        return cls(file_hash.upper(), album_id, str(track.get("mixsongid") or ""))
+        return cls(file_hash.upper(), album_id, str(track.get("mixsongid") or ""), slug if kind == "mixsong" else "")
 
-    def audio(self, body: bytes, page_url: str) -> KugouAudio:
+    def audio(self, body: bytes) -> KugouAudio:
         try:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError):
@@ -104,6 +105,10 @@ class _Recording:
             raise MusicPlaybackError("酷狗播放接口未提供可下载的官方 MP3/M4A 音频。")
         title = data.get("songName")
         singer = data.get("singerName") or data.get("author_name")
+        page_url = (
+            f"https://m.kugou.com/mixsong/{self.mix_slug}.html" if self.mix_slug
+            else f"https://m.kugou.com/play/info?hash={self.file_hash}&album_id={album_id}"
+        )
         return KugouAudio(
             f"{self.file_hash}:{album_id}", url, page_url,
             title.strip() if isinstance(title, str) else "", singer.strip() if isinstance(singer, str) else "",
@@ -130,7 +135,7 @@ class KugouPlayback:
         else:
             recording = _Recording(kind.upper(), identifier)
         params = {"cmd": "playInfo", "hash": recording.file_hash, "album_id": recording.album_id}
-        return recording.audio(await self._read(_PLAY_INFO, "酷狗播放接口", params=params), page)
+        return recording.audio(await self._read(_PLAY_INFO, "酷狗播放接口", params=params))
 
     async def music_card(self, song: SongInfo) -> Dict[str, str]:
         """用已核对的同一首单曲构卡；直链必须可在不带账号 Cookie 时访问。"""
