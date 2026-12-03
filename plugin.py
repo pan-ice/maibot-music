@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, AsyncIterator, Dict, FrozenSet, List, Literal, Mapping, Tuple
 from weakref import WeakValueDictionary
 
@@ -14,6 +16,7 @@ from pydantic import ConfigDict, field_validator, model_validator
 import asyncio
 import json
 import re
+import sqlite3
 import time
 
 from .artist_matching import ArtistMatch, match_artist, match_credits
@@ -23,12 +26,15 @@ from .kugou_playback import KUGOU_COOKIE_NAMES, split_legacy_kugou_cookie
 from .music_api import MusicSearchClient
 from .music_models import AlbumOwnership, BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, MusicPlaybackError, SongInfo, normalized_song_text
 from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, PUBLIC_PLATFORMS, normalize_platform
+from .playlist import PLAYLIST_COMMAND_PATTERN, PlaylistFeature, parse_playlist_command
+from .playlist_store import PlaylistError, PlaylistStore
 from .public_sources import normalize_bilibili_sessdata
 from .song_ranking import ALBUM_SORT_STRATEGIES, SongSortStrategy, song_strategy_rank
 from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page
 
 _DEFAULT_SEARCH_LIMIT = 5
 _AUTO_PARSE_BUDGET_SECONDS = 120
+_GROUP_ROLE_TIMEOUT_SECONDS = 8
 
 
 # ===== 配置模型 =====
@@ -439,6 +445,7 @@ class MusicPlugin(MaiBotPlugin):
     """音乐插件 — 搜索点歌、解析音乐链接，发送语音音频。"""
 
     config_model = MusicPluginConfig
+    _playlist: PlaylistFeature | None = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -652,15 +659,35 @@ class MusicPlugin(MaiBotPlugin):
         lines.append(f"使用 {pfx}选歌 <序号> 选择歌曲，如 {pfx}选歌 1")
         return "\n".join(lines)
 
+    async def _remember_song_delivery(self, result: bool | Mapping[str, Any], song: SongInfo, stream_id: str) -> bool:
+        if not isinstance(result, Mapping):
+            return bool(result)
+        sent = result.get("sent", result.get("success")) is True
+        message_id = result.get("message_id")
+        if sent and self._playlist is not None and isinstance(message_id, (str, int)) and str(message_id).strip():
+            try:
+                await asyncio.to_thread(self._playlist.store.remember, stream_id, str(message_id).strip(), song)
+            except (PlaylistError, sqlite3.Error):
+                self.ctx.logger.exception("歌曲已发送，但未能登记歌单引用: %s %s", song.platform, song.song_id)
+        return sent
+
+    async def _send_song_segment(
+        self, song: SongInfo, stream_id: str, segment_type: str, payload: Mapping[str, Any], **kwargs: Any,
+    ) -> bool:
+        if self._playlist is not None:
+            kwargs["return_details"] = True
+        result = await self.ctx.send.custom(segment_type, payload, stream_id, **kwargs)
+        return await self._remember_song_delivery(result, song, stream_id)
+
     async def _send_music_card(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
         """将音乐段交给当前聊天流的适配器发送。"""
         label = f"{PLATFORM_NAMES[song.platform]}可播卡"
         try:
             if song.platform == "163" and not self.config.netease.MUSIC_U.strip():
-                sent = await self.ctx.send.custom("music", {"type": "163", "id": song.song_id}, stream_id)
+                sent = await self._send_song_segment(song, stream_id, "music", {"type": "163", "id": song.song_id})
             else:
                 payload = await self._get_api().music_card_payload(song)
-                sent = await self.ctx.send.custom("music", payload, stream_id, storage_message=False)
+                sent = await self._send_song_segment(song, stream_id, "music", payload, storage_message=False)
             if not sent:
                 raise MusicAPIResponseError("适配器未确认发送成功，请检查适配器是否支持音乐卡片及其日志。")
         except MusicAPIResponseError as exc:
@@ -730,11 +757,7 @@ class MusicPlugin(MaiBotPlugin):
                 cache_path = await audio_cache.get_or_download(song.platform, cache_id, audio_url, *backup_urls)
                 voice_reference = audio_cache.napcat_path(cache_path)
 
-            sent = await self.ctx.send.custom(
-                "voiceurl",
-                {"url": voice_reference},
-                stream_id,
-            )
+            sent = await self._send_song_segment(song, stream_id, "voiceurl", {"url": voice_reference})
             if sent:
                 return True
 
@@ -769,7 +792,7 @@ class MusicPlugin(MaiBotPlugin):
             if video_url is None:
                 raise MusicAPIResponseError("B 站未提供完整的 MP4 视频")
             cache_path = await media_cache.get_or_download_bilibili_video(song.song_id, video_url)
-            if await self.ctx.send.custom("videourl", {"url": media_cache.napcat_path(cache_path)}, stream_id):
+            if await self._send_song_segment(song, stream_id, "videourl", {"url": media_cache.napcat_path(cache_path)}):
                 return True
             failure = "适配器未确认视频发送，请检查共享缓存目录和适配器日志"
             self.ctx.logger.warning("B 站视频发送失败: %s: %s", song.song_id, failure)
@@ -811,7 +834,9 @@ class MusicPlugin(MaiBotPlugin):
             return False
         platform_name = PLATFORM_NAMES[song.platform]
         label = f"【{platform_name}】{song.display()}" if song.name else f"{platform_name}原站链接"
-        return await self.ctx.send.text(f"{label}\n{url}", stream_id)
+        options = {"return_details": True} if self._playlist is not None else {}
+        result = await self.ctx.send.text(f"{label}\n{url}", stream_id, **options)
+        return await self._remember_song_delivery(result, song, stream_id)
 
     async def _send_song(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
         """按平台能力和播放配置发送语音、视频、卡片或原站链接。"""
@@ -853,11 +878,17 @@ class MusicPlugin(MaiBotPlugin):
         """插件加载，初始化本地音乐缓存。"""
         self._error_log = PluginErrorLog(self.ctx.paths.data_dir / "log")
         try:
+            playlist = PlaylistStore(self.ctx.paths.data_dir / "playlists.sqlite3")
+            await asyncio.to_thread(playlist.initialize)
             await self._start_audio_cache()
         except BaseException:
             self._error_log.close()
             self._error_log = None
             raise
+        self._playlist = PlaylistFeature(
+            playlist, send_text=self._playlist_text, send_file=self._playlist_file,
+            search=self._playlist_search, resolve_link=self._playlist_song_from_link, play=self._play_playlist_song,
+        )
         self.ctx.logger.info("音乐插件已加载")
 
     async def on_unload(self) -> None:
@@ -866,6 +897,7 @@ class MusicPlugin(MaiBotPlugin):
             await self._stop_audio_cache(close_clients=True)
             self._pending_choices.clear()
         finally:
+            self._playlist = None
             if self._error_log is not None:
                 self._error_log.close()
                 self._error_log = None
@@ -1240,6 +1272,109 @@ class MusicPlugin(MaiBotPlugin):
 
     # ===== Command 组件 =====
 
+    async def _playlist_text(self, text: str, stream_id: str) -> bool:
+        return await self.ctx.send.text(text, stream_id)
+
+    async def _playlist_file(self, content: bytes, stream_id: str) -> bool:
+        encoded = b64encode(content).decode("ascii")
+        return await self.ctx.send.custom(
+            "file", {"url": f"base64://{encoded}", "name": "歌单.json"}, stream_id, storage_message=False,
+        )
+
+    async def _playlist_song_from_link(self, url: str) -> SongInfo | None:
+        resolved = await self._resolve_music_link(url)
+        if resolved is None:
+            return None
+        platform, song_id = resolved
+        if platform == "qq":
+            detail = await self._get_api().get_qq_song_detail(song_id)
+            if detail is not None and detail.song_id == song_id:
+                return detail
+        return SongInfo(song_id, "", "", "", platform)
+
+    async def _playlist_search(self, keyword: str) -> List[SongInfo]:
+        first, _, rest = keyword.partition(" ")
+        platform = normalize_platform(first) if rest.strip() else None
+        query = rest.strip() if platform else keyword
+        batch = await self._first_results(query, self._search_platforms(platform), limit=min(self.config.music.search_limit, 10))
+        if not batch.songs:
+            raise PlaylistError(batch.reason)
+        return batch.songs
+
+    async def _play_playlist_song(self, song: SongInfo, stream_id: str) -> bool:
+        return await self._send_song(song, stream_id, silent=True)
+
+    async def _is_playlist_group_manager(self, metadata: Any, group_id: str, user_id: str) -> bool:
+        if not isinstance(metadata, Mapping) or metadata.get("relayed_by_plugin"):
+            raise PlaylistError("无法核验这条消息的群管理身份。")
+        if metadata.get("napcat_message_type") != "group":
+            raise PlaylistError("当前消息来源不支持核验 QQ 群管理身份。")
+        if not all(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) for identifier in (group_id, user_id)):
+            raise PlaylistError("缺少有效的 QQ 群号或发送者 QQ 号，无法核验群管理身份。")
+
+        client_type = metadata.get("client_type")
+        if client_type is None:
+            adapter_id = "maibot-team.napcat-adapter"
+        elif client_type in ("napcat", "snowluma", "onebot_v11"):
+            adapter_id = "maibot-team.snowluma-adapter"
+        else:
+            raise PlaylistError("当前适配器不支持核验 QQ 群管理身份。")
+
+        query_error = "未能核验当前群的管理身份，请检查 QQ 适配器连接及群成员查询权限。"
+        try:
+            async with asyncio.timeout(_GROUP_ROLE_TIMEOUT_SECONDS):
+                member = await self.ctx.api.call(
+                    f"{adapter_id}.adapter.napcat.group.get_group_member_info", version="1",
+                    group_id=group_id, user_id=user_id, no_cache=True,
+                )
+        except Exception as exc:
+            self.ctx.logger.warning("歌单群管理身份查询失败 (%s): %s", adapter_id, exc)
+            raise PlaylistError(query_error) from exc
+        if not isinstance(member, Mapping) or member.get("success") is False:
+            raise PlaylistError(query_error)
+        role = member.get("role")
+        if str(member.get("group_id")) != group_id or str(member.get("user_id")) != user_id or role not in (
+            "owner", "admin", "member",
+        ):
+            raise PlaylistError(query_error)
+        return role in ("owner", "admin")
+
+    @Command("歌单", description="管理当前群或私聊中的歌单", pattern=PLAYLIST_COMMAND_PATTERN)
+    async def handle_playlist_command(self, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, bool]:
+        prefix = self.config.music.command_prefix
+        message = kwargs.get("message")
+        command = parse_playlist_command(prefix, message, str(kwargs.get("text", "")))
+        if command is None:
+            return False, "", False
+        if self._playlist is None:
+            return False, "歌单尚未初始化。", True
+        raw_user_id, raw_group_id = kwargs.get("user_id"), kwargs.get("group_id")
+        user_id = raw_user_id.strip() if isinstance(raw_user_id, str) else ""
+        group_id = raw_group_id.strip() if isinstance(raw_group_id, str) else ""
+        message_info = message.get("message_info") if isinstance(message, Mapping) else None
+        metadata = message_info.get("additional_config") if isinstance(message_info, Mapping) else None
+        can_clear_private = (
+            raw_group_id == "" and isinstance(message_info, Mapping) and message_info.get("group_info") is None
+            and isinstance(metadata, Mapping) and not metadata.get("relayed_by_plugin")
+        )
+        check_group_manager = (
+            partial(self._is_playlist_group_manager, metadata, group_id, user_id)
+            if command.action in {"移除", "清空", "确认清空"} and group_id and kwargs.get("platform") == "qq" else None
+        )
+        try:
+            success, response = await self._playlist.handle(
+                command, stream_id=stream_id.strip(), user_id=user_id,
+                prefix=prefix, is_operator=kwargs.get("is_local_operator") is True,
+                check_group_manager=check_group_manager,
+                can_clear_private=can_clear_private,
+            )
+        except sqlite3.Error:
+            self.ctx.logger.exception("歌单数据库操作失败")
+            response = "无法访问歌单数据库，请查看插件日志。"
+            await self._playlist_text(response, stream_id)
+            success = False
+        return success, response, True
+
     @Command(
         "点歌",
         description="点歌命令，搜索歌曲并列出选择",
@@ -1473,7 +1608,8 @@ class MusicPlugin(MaiBotPlugin):
         if not text or not session_id:
             return {"action": "continue"}
 
-        if re.match(rf"^{re.escape(self.config.music.command_prefix)}点歌(?:\s|$)", text):
+        prefix = self.config.music.command_prefix
+        if re.match(rf"^{re.escape(prefix)}点歌(?:\s|$)", text) or parse_playlist_command(prefix, message, text):
             return {"action": "continue"}
 
         # ── 1. 音乐卡片解析 ──
