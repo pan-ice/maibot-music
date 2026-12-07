@@ -23,6 +23,7 @@ from .playlist_store import (
 from .url_parser import extract_urls
 
 PLAYLIST_COMMAND_PATTERN = r"(?s)^(?:\[回复.*\]\s*)?(?:@[^\r\n]+\s+)?\S歌单(?:\s+.*)?$"
+PLAYLIST_EXPORT_FILENAME = "歌单.txt"
 _COMMAND = re.compile(r"(?P<prefix>\S)歌单(?:\s+(?P<action>\S+)(?:\s+(?P<argument>.*))?)?", re.DOTALL)
 _STATE_TTL = 300
 _CLEAR_TTL = 60
@@ -184,8 +185,8 @@ class PlaylistFeature:
         elif action == "导出":
             content = await asyncio.to_thread(self.store.export, stream_id)
             if not await self._send_file(content, stream_id):
-                raise PlaylistError("未能发送歌单.json：当前适配器未确认文件发送。")
-            return True, "已导出歌单.json"
+                raise PlaylistError(f"未能发送{PLAYLIST_EXPORT_FILENAME}：当前适配器未确认文件发送。")
+            return True, f"已导出{PLAYLIST_EXPORT_FILENAME}"
         else:
             text = (f"{prefix}歌单 列表 [页码]／下一页／搜索 <关键词>／"
                     "添加 <单曲链接或歌名>／确认 [候选号]／播放 <编号>／移除 <编号>／导出／清空")

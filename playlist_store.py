@@ -188,17 +188,21 @@ class PlaylistStore:
             rows = db.execute(
                 f"SELECT number, song FROM playlist_tracks WHERE {_SESSION_TRACKS} ORDER BY number", (session_id,),
             ).fetchall()
-        entries = []
+        if not rows:
+            return "当前歌单是空的。\n".encode("utf-8")
+        lines = []
         for row in rows:
             track = self._track(row)
             song = track.song
-            entries.append({
-                "number": track.number, "platform": song.platform, "song_id": song.song_id,
-                "name": song.name, "artists": song.artists, "album": song.album,
-                "url": public_song_page(song.platform, song.song_id),
-            })
-        document = {"format": "maibot-music-playlist", "version": 1, "tracks": entries}
-        return (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            url = public_song_page(song.platform, song.song_id)
+            if url is None:
+                raise PlaylistError(f"歌单曲目 #{track.number} 缺少有效的原曲链接，无法导出。")
+            title = " ".join(song.name.split()) or song.song_id
+            artists = " ".join(song.artists.split())
+            if artists:
+                title = f"{title} - {artists}"
+            lines.append(f"{track.number}｜{title}｜{PLATFORM_NAMES[song.platform]}｜{url}")
+        return ("\n".join(lines) + "\n").encode("utf-8")
 
     def remember(self, session_id: str, message_id: str, song: SongInfo) -> None:
         data = _song_data(song)

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import Any, Dict, Tuple
 from unittest.mock import AsyncMock
 
-import json
 import re
 
 from maibot_sdk.context import PluginContext
@@ -268,9 +267,9 @@ async def test_new_session_has_an_empty_playlist(feature: PlaylistFeature, deliv
     assert await invoke(feature, "播放", "1") == (False, "当前歌单没有 #1。")
     assert await invoke(feature, "移除", "1") == (False, "当前歌单没有 #1。")
     delivery.play.assert_not_awaited()
-    assert (await invoke(feature, "导出"))[0]
+    assert await invoke(feature, "导出") == (True, "已导出歌单.txt")
     content, stream = delivery.file.await_args.args
-    assert stream == "group" and json.loads(content)["tracks"] == []
+    assert stream == "group" and content.decode("utf-8") == "当前歌单是空的。\n"
 
 
 def test_concurrent_adds_are_unique(store: PlaylistStore) -> None:
@@ -381,15 +380,16 @@ async def test_play_and_export_use_the_same_number(
     store.add("group", "member", song(11))
     store.add("group", "member", song(12))
     assert (await invoke(feature, "移除", "1"))[0]
+    store.add("group", "member", SongInfo("BV1xx411c7mD:2", "视频\n标题", "示例作者", "", "bilibili"))
     assert (await invoke(feature, "播放", "2"))[0]
     delivery.play.assert_awaited_once_with(song(12), "group")
-    assert (await invoke(feature, "导出"))[0]
+    assert await invoke(feature, "导出") == (True, "已导出歌单.txt")
     content, stream = delivery.file.await_args.args
     assert stream == "group"
-    assert json.loads(content)["tracks"] == [{
-        "number": 2, "platform": "163", "song_id": "12", "name": "作品12",
-        "artists": "示例歌手", "album": "示例专辑", "url": "https://music.163.com/song?id=12",
-    }]
+    assert content.decode("utf-8") == (
+        "2｜作品12 - 示例歌手｜网易云音乐｜https://music.163.com/song?id=12\n"
+        "3｜视频 标题 - 示例作者｜B站｜https://www.bilibili.com/video/BV1xx411c7mD/?p=2\n"
+    )
 
 
 @pytest.mark.asyncio
@@ -411,7 +411,7 @@ async def test_send_receipt_and_file_share_use_existing_adapter(
     request = call_host.await_args_list[1].kwargs["payload"]
     payload = request["args"]["content"]
     assert request["args"]["message_type"] == "file" and request["args"]["stream_id"] == "group"
-    assert payload["name"] == "歌单.json"
+    assert payload["name"] == "歌单.txt"
     assert b64decode(payload["url"].removeprefix("base64://")) == content
 
 

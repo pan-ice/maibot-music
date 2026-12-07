@@ -26,7 +26,7 @@ from .kugou_playback import KUGOU_COOKIE_NAMES, split_legacy_kugou_cookie
 from .music_api import MusicSearchClient
 from .music_models import AlbumOwnership, BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, MusicPlaybackError, SongInfo, normalized_song_text
 from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, PUBLIC_PLATFORMS, normalize_platform
-from .playlist import PLAYLIST_COMMAND_PATTERN, PlaylistFeature, parse_playlist_command
+from .playlist import PLAYLIST_COMMAND_PATTERN, PLAYLIST_EXPORT_FILENAME, PlaylistFeature, parse_playlist_command
 from .playlist_store import PlaylistError, PlaylistStore
 from .public_sources import normalize_bilibili_sessdata
 from .song_ranking import ALBUM_SORT_STRATEGIES, SongSortStrategy, song_strategy_rank
@@ -1278,7 +1278,7 @@ class MusicPlugin(MaiBotPlugin):
     async def _playlist_file(self, content: bytes, stream_id: str) -> bool:
         encoded = b64encode(content).decode("ascii")
         return await self.ctx.send.custom(
-            "file", {"url": f"base64://{encoded}", "name": "歌单.json"}, stream_id, storage_message=False,
+            "file", {"url": f"base64://{encoded}", "name": PLAYLIST_EXPORT_FILENAME}, stream_id, storage_message=False,
         )
 
     async def _playlist_song_from_link(self, url: str) -> SongInfo | None:
