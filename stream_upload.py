@@ -80,7 +80,7 @@ def _uploaded_path(value: Any, stream_id: str, filename: str) -> str:
     if isinstance(value, str) and value.isprintable():
         path = value.replace("\\", "/")
         if (
-            re.match(r"^(?:[A-Za-z]:)?/(?!/)", path) and ".." not in path.split("/")
+            not value.startswith("\\") and re.match(r"^(?:[A-Za-z]:)?/(?!/)", path) and ".." not in path.split("/")
             and path.rsplit("/", 1)[-1] in {filename, f"{stream_id}__{filename}"}
         ):
             return value

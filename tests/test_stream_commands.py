@@ -60,22 +60,25 @@ def deliveries(plugin: MusicPlugin, cdn: AsyncMock, monkeypatch: pytest.MonkeyPa
         if payload["capability"] == "chat.get_all_streams":
             assert args["platform"] == "qq"
             return {"success": True, "streams": [_stream("group"), _stream("private")]}
+        if payload["capability"] == "send.custom":
+            assert args["message_type"] == "file" and "data" not in args
+            assert args["storage_message"] is False and args["return_details"] is True
+            assert args["processed_plain_text"] == "[文件] " + args["content"]["name"]
+            assert any(
+                upload.finished and upload.received == _TRACK
+                and args["content"]["url"] == f"file:///temp/{upload.stream}__{upload.filename}"
+                for upload in uploads.values()
+            )
+            sent.append(args)
+            return {"success": True, "sent": True, "message_id": None}
         assert payload["capability"] == "api.call" and args["version"] == "1"
         name = args["api_name"]
         if name == _PREFIX + "system.get_login_info":
             return {"success": True, "result": {"user_id": 10001}}
         params = args["args"]["params"]
-        if name == _PREFIX + "file.upload_file_stream":
-            upload = uploads.setdefault(params["stream_id"], Upload())
-            return {"success": True, "result": await upload.call(params)}
-        action = "upload_group_file" if "group_id" in params else "upload_private_file"
-        assert name == _PREFIX + "file." + action and params["upload_file"] is True
-        assert any(
-            upload.finished and upload.received == _TRACK and params["file"].endswith(upload.filename)
-            for upload in uploads.values()
-        )
-        sent.append(params)
-        return {"success": True, "result": {"status": "ok", "retcode": 0, "data": {"file_id": "file-1"}}}
+        assert name == _PREFIX + "file.upload_file_stream"
+        upload = uploads.setdefault(params["stream_id"], Upload())
+        return {"success": True, "result": await upload.call(params)}
 
     plugin.ctx.call_host_method.side_effect = host
     return sent
@@ -100,9 +103,9 @@ async def test_concurrent_selection_and_playlist_stay_in_their_chats(
         plugin.handle_playlist_command(**_command("private", "/歌单 播放 1")),
     )
     assert selection[0] and playlist[0], (selection, playlist)
-    assert len(deliveries) == 2 and len({item["file"] for item in deliveries}) == 2
-    assert {(item["name"], item.get("group_id"), item.get("user_id")) for item in deliveries} == {
-        ("花海 - 周杰伦.mp3", "10002", None), ("晴天 - 周杰伦.mp3", None, "10003"),
+    assert len(deliveries) == 2 and len({item["content"]["url"] for item in deliveries}) == 2
+    assert {(item["content"]["name"], item["stream_id"]) for item in deliveries} == {
+        ("花海 - 周杰伦.mp3", "group"), ("晴天 - 周杰伦.mp3", "private"),
     }
 
 
@@ -112,7 +115,7 @@ async def test_auto_link_aborts_on_stream_delivery(
 ) -> None:
     message = _command("group", "https://music.163.com/song?id=123")["message"]
     assert await plugin.handle_music_url_parse(message=message) == {"action": "abort"}
-    assert len(deliveries) == 1 and deliveries[0]["group_id"] == "10002"
+    assert len(deliveries) == 1 and deliveries[0]["stream_id"] == "group"
     assert not list(tmp_path.iterdir())
 
 
@@ -159,7 +162,7 @@ async def test_tool_only_uses_recent_incoming_target_for_its_chat(
     await plugin.handle_music_url_parse(message=_command("group", "下午好")["message"])
     result = await plugin.handle_search_music(**tool)
     assert "已发送" in result["content"]
-    assert len(deliveries) == 1 and deliveries[0]["user_id"] == "10003"
+    assert len(deliveries) == 1 and deliveries[0]["stream_id"] == "private"
     # 新消息表明当前是临时私聊，旧的好友上下文不能再用。
     message["message_info"]["additional_config"]["platform_io_temp_group_id"] = "10002"
     await plugin.handle_music_url_parse(message=message)
@@ -193,31 +196,28 @@ async def test_large_song_downloaded_once_and_sent_as_one_file(
     plugin._playlist = SimpleNamespace(store=Mock())
     plugin.ctx.chat.get_all_streams = AsyncMock(return_value=[stream])
     upload = Upload(windows=client is None)
-    sent: List[Dict[str, Any]] = []
-    send_action = f"upload_{kind}_file"
 
     async def call(name: str, *, version: str, **kwargs: Any) -> Dict[str, Any]:
         assert version == "1" and name.startswith(prefix)
         if name == prefix + "system.get_login_info":
             return {"user_id": "10001"}
-        action = name.removeprefix(prefix + "file.")
-        assert set(kwargs) == {"params"}
-        if action == "upload_file_stream":
-            return await upload.call(kwargs["params"])
-        assert action == send_action and upload.finished and upload.received == body
-        sent.append(kwargs["params"])
-        return {"status": "ok", "retcode": 0, "data": {"file_id": "file-1"}}
+        assert name == prefix + "file.upload_file_stream" and set(kwargs) == {"params"}
+        return await upload.call(kwargs["params"])
 
     plugin.ctx.api.call = call
     monkeypatch.setattr(temporary_audio, "_encode_attachment", Mock(side_effect=AssertionError("整曲不应内联")))
     ok, detail, _ = await plugin.handle_music_command(**command)
     assert ok, detail
-    assert upload.count == limit + 1 and len(sent) == 1
-    key = "group_id" if kind == "group" else "user_id"
-    assert sent[0][key] == command[key] and sent[0]["file"].endswith(upload.filename)
-    assert sent[0]["name"] == "晴天 - 周杰伦.mp3" and sent[0]["upload_file"] is True
+    assert upload.count == limit + 1 and upload.finished and upload.received == body
     assert plugin.ctx.chat.get_all_streams.await_count == 2
-    plugin.ctx.call_host_method.assert_not_awaited()
+    plugin.ctx.call_host_method.assert_awaited_once()
+    request = plugin.ctx.call_host_method.await_args.kwargs["payload"]
+    assert request["capability"] == "send.custom"
+    uri = f"file:///C:/temp/{upload.filename}" if upload.windows else f"file:///temp/{upload.stream}__{upload.filename}"
+    assert request["args"] == {
+        "message_type": "file", "stream_id": kind, "content": {"url": uri, "name": "晴天 - 周杰伦.mp3"},
+        "storage_message": False, "return_details": True, "processed_plain_text": "[文件] 晴天 - 周杰伦.mp3",
+    }
     plugin._playlist.store.remember.assert_not_called()
     cdn.assert_awaited_once()
     assert not list(tmp_path.iterdir())
@@ -240,6 +240,50 @@ async def test_inline_boundary_and_config_limit(
         assert ok
         plugin.ctx.call_host_method.assert_awaited_once()
         assert plugin.ctx.call_host_method.await_args.kwargs["payload"]["capability"] == "send.custom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("canonical", ["20002", "merged-user"])
+async def test_private_upload_uses_mapped_session_and_checks_original_peer(
+    plugin: MusicPlugin, deliveries: List[Dict[str, Any]], canonical: str,
+) -> None:
+    command = _command("private", "/点歌 晴天")
+    info = command["message"]["message_info"]
+    info["additional_config"].update(identity_original_user_id="10003", identity_canonical_user_id=canonical)
+    info["user_info"]["user_id"] = command["user_id"] = canonical
+    stream = {**_stream("private"), "user_id": canonical}
+    plugin.ctx.chat.get_all_streams = AsyncMock(return_value=[stream])
+    ok, detail, _ = await plugin.handle_music_command(**command)
+    assert ok, detail
+    assert len(deliveries) == 1 and deliveries[0]["stream_id"] == "private"
+    assert "user_id" not in deliveries[0] and "platform_io_target_user_id" not in deliveries[0]
+    assert plugin.ctx.chat.get_all_streams.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", [
+    {"identity_original_user_id": "10003"}, {"identity_canonical_user_id": "10003"},
+    {"identity_original_user_id": "10003", "identity_canonical_user_id": "20002"},
+    {"identity_original_user_id": "10004", "identity_canonical_user_id": "10003"},
+    {"identity_original_user_id": "invalid", "identity_canonical_user_id": "10003"},
+])
+async def test_private_upload_rejects_incomplete_or_conflicting_mapping(
+    plugin: MusicPlugin, deliveries: List[Dict[str, Any]], mapping: Dict[str, str],
+) -> None:
+    command = _command("private", "/点歌 晴天")
+    command["message"]["message_info"]["additional_config"].update(mapping)
+    ok, detail, _ = await plugin.handle_music_command(**command)
+    assert not ok and "无法使用分块" in detail and not deliveries
+    plugin.ctx.call_host_method.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("path", "uri"), [
+    (r"C:\A B\#1%\song.mp3", "file:///C:/A%20B/%231%25/song.mp3"),
+    ("/A B/#1%/song.mp3", "file:///A%20B/%231%25/song.mp3"),
+])
+def test_staged_file_uri_uses_remote_platform(path: str, uri: str) -> None:
+    audio = temporary_audio.StagedAudioFile("歌曲.mp3", path)
+    assert audio.as_attachment() == {"url": uri, "name": "歌曲.mp3"}
 
 
 @pytest.mark.asyncio
@@ -312,7 +356,7 @@ async def test_ambiguous_or_changed_route_prevents_delivery(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("receipt", ["timeout", "missing", "failed", "message"])
+@pytest.mark.parametrize("receipt", ["timeout", "missing", "failed", "blocked", "message", "file_only", "zero"])
 async def test_staged_file_is_never_resubmitted_after_final_action(
     plugin: MusicPlugin, deliveries: List[Dict[str, Any]], receipt: str, cdn: AsyncMock, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -323,15 +367,18 @@ async def test_staged_file_is_never_resubmitted_after_final_action(
 
     async def submit(method: str, *, payload: Dict[str, Any], timeout_ms: int | None) -> Dict[str, Any]:
         response = await host(method, payload=payload, timeout_ms=timeout_ms)
-        if payload["args"].get("api_name") == _PREFIX + "file.upload_group_file":
+        if payload["capability"] == "send.custom":
             if receipt == "timeout":
                 raise TimeoutError("private-path")
             if receipt == "missing":
-                response["result"]["data"]["file_id"] = None
-            elif receipt == "failed":
-                response["result"]["status"] = "failed"
-            else:
-                response["result"]["data"]["message_id"] = 42
+                return {}
+            if receipt == "failed":
+                return {"success": False, "sent": False, "error": "private-path"}
+            if receipt == "blocked":
+                return {"success": True, "sent": False}
+            if receipt == "file_only":
+                return {"success": True, "sent": True, "file_id": "file-1"}
+            response["message_id"] = 0 if receipt == "zero" else 42
         return response
 
     plugin.ctx.call_host_method.side_effect = submit
@@ -340,6 +387,9 @@ async def test_staged_file_is_never_resubmitted_after_final_action(
     if receipt == "message":
         assert ok
         plugin._playlist.store.remember.assert_called_once_with("group", "42", _SONG)
+    elif receipt in ("file_only", "zero"):
+        assert ok
+        plugin._playlist.store.remember.assert_not_called()
     else:
         assert not ok and "未确认" in detail and "private-" not in detail + caplog.text
         plugin._playlist.store.remember.assert_not_called()

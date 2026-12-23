@@ -6,7 +6,7 @@ from base64 import b64encode
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from packaging.version import InvalidVersion, Version
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Awaitable, Callable, Dict
 from unicodedata import category
@@ -109,6 +109,11 @@ def _attachment_name(song: SongInfo, suffix: str) -> str:
 class StagedAudioFile:
     name: str
     remote_path: str = field(repr=False)
+
+    def as_attachment(self) -> Dict[str, str]:
+        # 按协议端的路径格式编码，不能假设它和插件运行在同一种系统上。
+        path = PurePosixPath(self.remote_path) if self.remote_path.startswith("/") else PureWindowsPath(self.remote_path)
+        return {"url": path.as_uri(), "name": self.name}
 
 
 def _attachment_size(path: Path, limit: int) -> int:

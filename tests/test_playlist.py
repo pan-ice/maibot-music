@@ -2,17 +2,15 @@
 
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
+from maibot_sdk.context import PluginContext
 from pathlib import Path
 from time import thread_time
 from types import SimpleNamespace
 from typing import Any, Dict, Tuple
 from unittest.mock import AsyncMock
 
-import re
-
-from maibot_sdk.context import PluginContext
-
 import pytest
+import re
 
 from maibot_music_test_target import playlist as playlist_module
 from maibot_music_test_target.music_models import MusicAPIResponseError, SongInfo
@@ -64,7 +62,7 @@ def playlist_plugin(feature: PlaylistFeature) -> MusicPlugin:
 async def invoke(
     feature: PlaylistFeature, action: str, argument: str = "", *,
     user: str = "member", stream: str = "group", reply: str = "",
-) -> tuple[bool, str]:
+) -> Tuple[bool, str]:
     return await feature.handle(
         PlaylistCommand(action, argument, reply), stream_id=stream, user_id=user, prefix="/", relayed_by_plugin=False,
     )
@@ -80,6 +78,7 @@ async def invoke_qq_playlist(
         message={
             "raw_message": [{"type": "text", "data": text}],
             "message_info": {
+                "user_info": {"user_id": user_id},
                 "group_info": {"group_id": group_id} if group_id else None,
                 "additional_config": {"napcat_message_type": "group" if group_id else "private", **(metadata or {})},
             },
@@ -111,6 +110,7 @@ def test_persistent_numbers_and_ownership(store: PlaylistStore) -> None:
     ({}, "maibot-team.napcat-adapter", "owner"),
     ({"client_type": "snowluma"}, "maibot-team.snowluma-adapter", "admin"),
     ({"client_type": "napcat"}, "maibot-team.snowluma-adapter", "admin"),
+    ({"client_type": "onebot_v11"}, "maibot-team.snowluma-adapter", "admin"),
 ])
 async def test_group_managers_can_remove_tracks_in_their_group(
     playlist_plugin: MusicPlugin, store: PlaylistStore, metadata: Dict[str, str], provider: str, role: str,
@@ -136,6 +136,71 @@ async def test_group_managers_can_remove_tracks_in_their_group(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("canonical", "role", "allowed"), [
+    ("10002", "member", False), ("merged-user", "admin", True),
+])
+async def test_mapped_group_permission_uses_real_qq_number(
+    playlist_plugin: MusicPlugin, store: PlaylistStore, canonical: str, role: str, allowed: bool,
+) -> None:
+    store.add("group", canonical, song(1))
+    metadata = {"identity_original_user_id": "10003", "identity_canonical_user_id": canonical}
+    member = {"group_id": 20001, "user_id": 10003, "role": role}
+    call_host = AsyncMock(return_value={"success": True, "result": member})
+    playlist_plugin.ctx.call_host_method = call_host
+    result = await invoke_qq_playlist(playlist_plugin, "移除 1", user_id=canonical, metadata=metadata)
+    assert result[0] is allowed
+    assert call_host.await_args.kwargs["payload"]["args"]["args"] == {
+        "group_id": "20001", "user_id": "10003", "no_cache": True,
+    }
+    assert store.snapshot("group").total == (0 if allowed else 1)
+
+
+@pytest.mark.asyncio
+async def test_merged_group_senders_do_not_share_confirmation_or_ownership(
+    playlist_plugin: MusicPlugin, store: PlaylistStore,
+) -> None:
+    first = {"identity_original_user_id": "10003", "identity_canonical_user_id": "10002"}
+    second = {**first, "identity_original_user_id": "10004"}
+    member = {"group_id": 20001, "user_id": 10004, "role": "member"}
+    call_host = AsyncMock(return_value={"success": True, "result": member})
+    playlist_plugin.ctx.call_host_method = call_host
+    assert (await invoke_qq_playlist(playlist_plugin, "添加 晴天", metadata=first))[0]
+    assert not (await invoke_qq_playlist(playlist_plugin, "确认", metadata=second))[0]
+    assert (await invoke_qq_playlist(playlist_plugin, "确认", metadata=first))[0]
+    assert not (await invoke_qq_playlist(playlist_plugin, "移除 1", metadata=second))[0]
+    assert (await invoke_qq_playlist(playlist_plugin, "移除 1", metadata=first))[0]
+    assert call_host.await_count == 1
+    store.add("group", "10001", song(2))
+    member.update(user_id=10003, role="owner")
+    assert (await invoke_qq_playlist(playlist_plugin, "清空", metadata=first))[0]
+    assert not (await invoke_qq_playlist(playlist_plugin, "确认清空", metadata=second))[0]
+    assert call_host.await_count == 2 and store.snapshot("group").total == 1
+    assert (await invoke_qq_playlist(playlist_plugin, "确认清空", metadata=first))[0]
+    assert call_host.await_count == 3 and store.snapshot("group").total == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [
+    {"identity_original_user_id": "10003"}, {"identity_canonical_user_id": "10002"},
+    {"identity_original_user_id": "10003", "identity_canonical_user_id": "10004"},
+    {"identity_original_user_id": "unknown", "identity_canonical_user_id": "10002"},
+    {"platform_io_target_group_id": "20002"},
+])
+async def test_invalid_mapping_cannot_claim_group_ownership_or_role(
+    playlist_plugin: MusicPlugin, store: PlaylistStore, metadata: Dict[str, str], delivery: SimpleNamespace,
+) -> None:
+    store.add("group", "10002", song(1))
+    playlist_plugin.ctx.call_host_method = AsyncMock()
+    for action in ("移除 1", "清空"):
+        success, detail, _ = await invoke_qq_playlist(playlist_plugin, action, metadata=metadata)
+        assert not success and "发送人" in detail
+        delivery.text.assert_awaited_once_with(detail, "group")
+        delivery.text.reset_mock()
+    playlist_plugin.ctx.call_host_method.assert_not_awaited()
+    assert store.snapshot("group").total == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("result", "message"), [
     ({"group_id": 20001, "user_id": 10002, "role": "member"}, "只有这首歌的添加者或本群群主、管理员"),
     ({"group_id": 20002, "user_id": 10002, "role": "owner"}, "未能核验"),
@@ -157,6 +222,8 @@ async def test_group_manager_permission_requires_a_verified_role_for_the_sender(
     ("", {"napcat_message_type": "private"}),
     ("20001", {"napcat_message_type": "private"}),
     ("20001", {"relayed_by_plugin": "some.plugin"}),
+    ("20001", {"client_type": "snowluma", "source_client_type": "other"}),
+    ("20001", {"client_type": "unknown"}),
 ])
 async def test_private_and_relayed_messages_cannot_use_group_manager_permission(
     playlist_plugin: MusicPlugin, store: PlaylistStore, group_id: str, metadata: Dict[str, str],

@@ -11,11 +11,10 @@ from threading import Lock
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, Mapping, Tuple, TypeGuard
 
 import asyncio
+import httpx
 import json
 import logging
 import time
-
-import httpx
 
 from .audio_cache import _run_disk_io
 from .credential_fields import ACCOUNT_CONFLICT, account_conflicts
@@ -238,22 +237,34 @@ class CredentialRefresh:
         self._last_checked_at = time.time()
 
     async def start(self) -> None:
+        if self._stop.is_set() or self._task is not None:
+            return
         try:
             self._store.validate(self._values)
         except CredentialRefreshError as exc:
             self._state, self._message = "error", "续期凭证格式无效，请检查该平台的配置。"
             logger.warning("%s未启用续期：%s", self._label, exc)
             return
+        delay = await self._load_session()
+        if self._stop.is_set() or self._task is not None:
+            return
+        self._task = asyncio.create_task(self._run(delay), name=f"maibot-music-refresh-{self._label}")
+        self._task.add_done_callback(self._report_failure)
+
+    async def _load_session(self) -> float | None:
+        """返回距下次续期的秒数。记录读取失败时只重试读取，避免用旧配置覆盖已换发的凭证。"""
         try:
             saved = await _run_disk_io(self._store.load, activate=True)
         except (OSError, ValueError, CredentialRefreshError) as exc:
-            logger.warning("%s续期记录无法读取，将使用配置的凭证：%s", self._label, type(exc).__name__)
-            saved = None
-        if self._stop.is_set() or self._task is not None:
-            return
-
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError from None
+            logger.warning("%s续期记录无法读取，将重试读取：%s", self._label, type(exc).__name__)
+            self._record_check("error", "无法读取续期记录，已暂停续期，将自动重试读取。请检查记录格式和读取权限。")
+            self._next_check_at = time.time() + min(RETRY_SECONDS, self._interval)
+            return None
         delay = 0.0
-        if saved is not None:
+        if saved is not None and not self._stop.is_set():
             self._values, refreshed_at = saved
             self._install(self._values)
             self._last_refreshed_at = float(refreshed_at)
@@ -263,8 +274,7 @@ class CredentialRefresh:
             if delay > 0:
                 self._state, self._message = "scheduled", "已读取上次保存的凭证，等待定时检查。"
                 self._next_check_at = now + delay
-        self._task = asyncio.create_task(self._run(delay), name=f"maibot-music-refresh-{self._label}")
-        self._task.add_done_callback(self._report_failure)
+        return delay
 
     def _report_failure(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and (exc := task.exception()) is not None:
@@ -290,23 +300,35 @@ class CredentialRefresh:
         self._next_check_at = None
         return not self._stop.is_set()
 
+    async def _save_once(self, refreshed_at: float) -> bool:
+        try:
+            await _run_disk_io(self._store.save, self._values, refreshed_at)
+        except OSError as exc:
+            logger.warning("%s凭证已在本次运行中更新，但无法保存：%s", self._label, type(exc).__name__)
+            return False
+        self._last_refreshed_at = refreshed_at
+        return True
+
     async def _save_update(self, refreshed_at: float) -> bool:
         self._state, self._message = "checking", "正在保存新凭证。"
         self._saving = True
         try:
-            while True:
+            while not await self._save_once(refreshed_at):
+                self._record_check("error", "新凭证已生效但未能保存，将重试保存。请检查数据目录的写入权限和磁盘空间。")
                 try:
-                    await asyncio.to_thread(self._store.save, self._values, refreshed_at)
-                except OSError as exc:
-                    logger.warning("%s凭证已在本次运行中更新，但无法保存：%s", self._label, type(exc).__name__)
-                    if self._stop.is_set():
-                        return False
-                    self._record_check("error", "新凭证已生效但未能保存，将重试保存。请检查数据目录的写入权限和磁盘空间。")
-                    # 重载或卸载会提前唤醒等待，此时再保存一次，不再进入下一轮等待。
-                    await self._wait_for_attempt(min(RETRY_SECONDS, self._interval))
-                else:
-                    self._last_refreshed_at = refreshed_at
-                    return True
+                    # 取消与写盘失败可能同时发生，线程的 OSError 会先于取消异常传回。
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        raise asyncio.CancelledError
+                    retry = await self._wait_for_attempt(min(RETRY_SECONDS, self._interval))
+                except asyncio.CancelledError:
+                    # Runner 会先取消任务再调用 on_unload，须在交还控制权前最后保存一次。
+                    await self._save_once(refreshed_at)
+                    raise
+                if not retry:
+                    # 正常热重载可能在首次写入时到达，也可能提前唤醒重试等待。
+                    return await self._save_once(refreshed_at)
+            return True
         finally:
             self._saving = False
 
@@ -327,7 +349,11 @@ class CredentialRefresh:
                 return True
         return False
 
-    async def _run(self, delay: float) -> None:
+    async def _run(self, delay: float | None) -> None:
+        while delay is None:
+            if not await self._wait_for_attempt(min(RETRY_SECONDS, self._interval)):
+                return
+            delay = await self._load_session()
         pending_confirm: Callable[[], Awaitable[None]] | None = None
         while await self._wait_for_attempt(delay):
             if pending_confirm is None:

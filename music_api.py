@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from pathlib import Path
 from ssl import SSLContext
 from typing import Any, Dict, List, Literal, Set, Tuple
@@ -9,13 +10,11 @@ from urllib.parse import urljoin, urlparse
 
 import asyncio
 import hashlib
+import httpx
 import json
 import logging
 import re
 import secrets
-
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-import httpx
 
 from .album_access import netease_album_ownership, positive_price, qq_album_ownership
 from .credential_fields import CREDENTIAL_FIELDS
@@ -828,7 +827,10 @@ class MusicSearchClient:
             song_mid: 歌曲 mid。
 
         Returns:
-            SongInfo，查询失败返回 None。
+            歌曲详情，缺少歌名时返回 None。
+
+        Raises:
+            MusicAPIResponseError: 查询失败、详情格式错误或曲目标识与请求不符。
         """
         req_data = {
             "req_0": {
@@ -888,6 +890,8 @@ class MusicSearchClient:
             raise MusicAPIResponseError(
                 f"QQ音乐歌曲详情 track_info 不是对象: song_mid={song_mid} type={type(track).__name__}"
             )
+        if not song_mid or track.get("mid") != song_mid:
+            raise MusicPlaybackError("QQ 音乐返回的歌曲详情与所选曲目不符。")
 
         singers = track.get("singer", [])
         album_data = track.get("album", {})
@@ -899,7 +903,6 @@ class MusicSearchClient:
         ):
             raise MusicAPIResponseError(f"QQ音乐歌曲详情字段格式错误: song_mid={song_mid}")
 
-        mid = str(track.get("mid", "") or song_mid)
         name = str(track.get("name", ""))
         artist_names = tuple(
             str(singer.get("name", ""))
@@ -910,11 +913,11 @@ class MusicSearchClient:
         album_mid = str(album_data.get("mid", "") or "")
         media_mid = str(file_data.get("media_mid", ""))
 
-        if not mid or not name:
+        if not name:
             return None
 
         return SongInfo(
-            song_id=mid,
+            song_id=song_mid,
             name=name,
             artists=", ".join(artist_names),
             album=album,

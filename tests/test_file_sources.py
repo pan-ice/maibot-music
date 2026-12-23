@@ -2,13 +2,12 @@
 
 from typing import Any, Dict
 
-import json
-
 import httpx
+import json
 import pytest
 
 from maibot_music_test_target.music_api import MusicSearchClient, resolve_audio_source
-from maibot_music_test_target.music_models import SongInfo
+from maibot_music_test_target.music_models import MusicPlaybackError, SongInfo
 
 
 @pytest.mark.asyncio
@@ -59,6 +58,30 @@ async def test_netease_file_source_checks_track_and_status_on_both_endpoints(
 
     assert methods == ["POST", "GET"]
     assert result == ("123", audio if valid_web else None, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mp3_only", "full_track_only"), [(True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("identity", [{"mid": "another-song"}, {"mid": ""}, {}])
+async def test_qq_rejects_unverified_song_detail_before_requesting_vkey(
+    mp3_only: bool, full_track_only: bool, identity: Dict[str, str],
+) -> None:
+    song = SongInfo("song", "作品", "歌手", "", "qq")
+    methods = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        req = json.loads(request.content)["req_0"]
+        methods.append(req["method"])
+        assert req["param"] == {"song_mid": song.song_id}
+        track = {**identity, "name": "其他曲目", "file": {"media_mid": "other-media"}}
+        return httpx.Response(200, json={"code": 0, "req_0": {"code": 0, "data": {"track_info": track}}})
+
+    api = object.__new__(MusicSearchClient)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as api._qq_client:
+        with pytest.raises(MusicPlaybackError, match="与所选曲目不符"):
+            await resolve_audio_source(api, song, mp3_only=mp3_only, full_track_only=full_track_only)
+
+    assert methods == ["get_song_detail_yqq"]
 
 
 @pytest.mark.asyncio

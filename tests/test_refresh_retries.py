@@ -4,12 +4,98 @@ from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import logging
-
 import pytest
+import threading
+import time
 
 from maibot_music_test_target import credential_refresh
 from maibot_music_test_target.credential_refresh import CredentialRefresh, LoginRequired, RefreshUpdate
 from maibot_music_test_target.http_logging import hide_private_http_logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [PermissionError, ValueError, credential_refresh.CredentialRefreshError])
+async def test_unreadable_session_is_retried_before_renewal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: type[Exception],
+) -> None:
+    monkeypatch.setattr(credential_refresh, "RETRY_SECONDS", 0.02)
+    rotated = {"SESSDATA": "rotated"}
+    saved_at = time.time()
+    renew = AsyncMock(return_value=None)
+    install = Mock()
+    worker = CredentialRefresh(
+        "B 站", tmp_path / "session.json", {"SESSDATA": "manual"}, ("SESSDATA",), renew, install,
+    )
+    load = Mock(side_effect=[failure("private-cookie"), (rotated, saved_at)])
+    monkeypatch.setattr(worker.store, "load", load)
+    await worker.start()
+    try:
+        status = worker.status()
+        assert status["state"] == "error" and "读取" in status["message"]
+        assert status["next_check_at"] > status["last_checked_at"]
+        assert "private-cookie" not in str(status) + caplog.text
+        install.assert_not_called()
+        async with asyncio.timeout(2):
+            while worker.status()["state"] != "scheduled":
+                await asyncio.sleep(0.005)
+        assert load.call_count == 2
+        install.assert_called_once_with(rotated)
+        assert worker.status()["last_refreshed_at"] == saved_at
+        renew.assert_not_awaited()
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_failed_restore_does_not_start_a_retry_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    reading = asyncio.Event()
+    resume = threading.Event()
+    renew = AsyncMock(return_value=None)
+    worker = CredentialRefresh(
+        "B 站", tmp_path / "session.json", {"SESSDATA": "manual"}, ("SESSDATA",), renew, Mock(),
+    )
+
+    def slow_load(*, activate: bool) -> None:
+        assert activate
+        loop.call_soon_threadsafe(reading.set)
+        assert resume.wait(timeout=3)
+        raise OSError
+
+    monkeypatch.setattr(worker.store, "load", slow_load)
+    start = asyncio.create_task(worker.start())
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=2)
+        start.cancel()
+        await asyncio.sleep(0)
+        assert not start.done()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, timeout=1)
+        assert worker._task is None
+        renew.assert_not_awaited()
+    finally:
+        resume.set()
+        await asyncio.gather(start, return_exceptions=True)
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_close_preserves_corrupt_session_file_without_renewal(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    await asyncio.to_thread(path.write_bytes, b"{bad-json")
+    renew = AsyncMock(return_value=RefreshUpdate({"SESSDATA": "new-session"}))
+    worker = CredentialRefresh("B 站", path, {"SESSDATA": "manual"}, ("SESSDATA",), renew, Mock())
+    await worker.start()
+    try:
+        await asyncio.sleep(0)
+        assert worker.status()["state"] == "error"
+    finally:
+        await asyncio.wait_for(worker.close(), timeout=1)
+    renew.assert_not_awaited()
+    assert await asyncio.to_thread(path.read_bytes) == b"{bad-json"
 
 
 @pytest.mark.asyncio
@@ -153,8 +239,9 @@ async def test_close_during_retry_delay_preserves_error_until_stopped(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_before_close", [False, True])
 async def test_close_retries_pending_save_once_before_reload_without_confirmation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_before_close: bool,
 ) -> None:
     updated = {"SESSDATA": "new-session"}
     confirm = AsyncMock()
@@ -178,10 +265,69 @@ async def test_close_retries_pending_save_once_before_reload_without_confirmatio
             while worker.status()["state"] == "checking":
                 await asyncio.sleep(0.005)
         assert worker.status()["state"] == "error"
+        if cancel_before_close:
+            assert worker._task is not None
+            worker._task.cancel()
+            async with asyncio.timeout(1):
+                await asyncio.wait((worker._task,))
+            assert worker._task.cancelled()
     finally:
         await asyncio.wait_for(asyncio.gather(worker.close(), worker.close()), timeout=1)
     assert len(saved_at) == 2 and saved_at[0] == saved_at[1]
     assert await asyncio.to_thread(worker._store.load) == (updated, saved_at[0])
+    confirm.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_write_fails", [False, True])
+@pytest.mark.parametrize("cancel_before_close", [False, True])
+async def test_reload_drains_inflight_save_before_starting_a_new_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_write_fails: bool, cancel_before_close: bool,
+) -> None:
+    loop = asyncio.get_running_loop()
+    saving = asyncio.Event()
+    resume = threading.Event()
+    updated = {"SESSDATA": "new-session"}
+    confirm = AsyncMock()
+    worker = CredentialRefresh(
+        "B 站", tmp_path / "session.json", {"SESSDATA": "manual"}, ("SESSDATA",),
+        AsyncMock(return_value=RefreshUpdate(updated, confirm)), Mock(),
+    )
+    save = worker.store.save
+    saved_at: List[float] = []
+
+    def slow_save(values: Mapping[str, str], refreshed_at: float) -> None:
+        saved_at.append(refreshed_at)
+        if len(saved_at) == 1:
+            loop.call_soon_threadsafe(saving.set)
+            assert resume.wait(timeout=3)
+            if first_write_fails:
+                raise OSError
+        save(values, refreshed_at)
+
+    monkeypatch.setattr(worker.store, "save", slow_save)
+    await worker.start()
+    closing = None
+    try:
+        await asyncio.wait_for(saving.wait(), timeout=2)
+        assert worker._task is not None
+        if cancel_before_close:
+            worker._task.cancel()
+        else:
+            closing = asyncio.create_task(worker.close())
+        await asyncio.sleep(0)
+        assert not worker._task.done()
+        resume.set()
+        async with asyncio.timeout(1):
+            await asyncio.wait((worker._task,))
+        assert worker._task.cancelled() is cancel_before_close
+    finally:
+        resume.set()
+        if closing is not None:
+            await closing
+        await worker.close()
+    assert len(saved_at) == 1 + first_write_fails and len(set(saved_at)) == 1
+    assert await asyncio.to_thread(worker.store.load) == (updated, saved_at[0])
     confirm.assert_not_awaited()
 
 

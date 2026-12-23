@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from typing import Dict, Mapping, Tuple
 from urllib.parse import unquote
 
+import httpx
 import logging
 import re
 import time
-
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-import httpx
 
 from .credential_refresh import (
     CredentialRefreshError,

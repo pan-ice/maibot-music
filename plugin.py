@@ -8,15 +8,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
+from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
+from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
 from pathlib import Path
+from pydantic import ConfigDict, field_validator
 from ssl import SSLContext
 from typing import Any, AsyncIterator, Dict, FrozenSet, List, Literal, Mapping, Tuple, get_args
 from uuid import uuid4
 from weakref import WeakValueDictionary
-
-from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
-from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
-from pydantic import ConfigDict, field_validator
 
 import asyncio
 import httpx
@@ -47,6 +46,7 @@ from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, 
 from .playlist import PLAYLIST_COMMAND_PATTERN, PLAYLIST_EXPORT_FILENAME, PlaylistFeature, parse_playlist_command
 from .playlist_store import PlaylistError, PlaylistStore
 from .public_sources import normalize_bilibili_sessdata
+from .qq_routing import group_sender_qq_id, qq_adapter_prefix, qq_id
 from .song_ranking import ALBUM_SORT_STRATEGIES, SongSortStrategy, song_strategy_rank
 from .temporary_audio import StagedAudioFile, host_attachment_limit_mib, prepare_audio_file
 from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page
@@ -1030,9 +1030,10 @@ class MusicPlugin(MaiBotPlugin):
             sent, message_id = bool(result), None
         if sent and _AUTO_PARSE_CONFIRMED.get() is False:
             _AUTO_PARSE_CONFIRMED.set(True)
-        if sent and self._playlist is not None and isinstance(message_id, (str, int)) and str(message_id).strip():
+        reference = str(message_id).strip() if type(message_id) in (str, int) else ""
+        if sent and self._playlist is not None and reference not in ("", "0"):
             try:
-                await asyncio.to_thread(self._playlist.store.remember, stream_id, str(message_id).strip(), song)
+                await asyncio.to_thread(self._playlist.store.remember, stream_id, reference, song)
             except (PlaylistError, sqlite3.Error):
                 self.ctx.logger.exception("歌曲已发送，但未能登记歌单引用: %s %s", song.platform, song.song_id)
         return sent
@@ -1124,7 +1125,7 @@ class MusicPlugin(MaiBotPlugin):
                 await self._release_media_send()
 
     async def _send_audio_file(self, song: SongInfo, stream_id: str) -> bool:
-        """小文件走宿主文件段，大文件在同一适配器暂存并投递。"""
+        """大文件先在同一适配器暂存，所有文件均由宿主按会话投递。"""
         async with self._file_send_slots:
             await self._acquire_media_send()
             try:
@@ -1139,15 +1140,14 @@ class MusicPlugin(MaiBotPlugin):
                     if target is None:
                         raise MusicPlaybackError("缺少文件接收方，已停止发送。")
                     await target.verify(self.ctx)
-                    delivery = target.send(self.ctx, payload)
-                else:
+                    payload = payload.as_attachment()
+                try:
                     # SDK 的 send.custom 快捷方法会在 content 和 data 各放一份附件，超过宿主单帧限制。
-                    delivery = self.ctx.call_capability(
+                    result = await self.ctx.call_capability(
                         "send.custom", message_type="file", content=payload, stream_id=stream_id,
+                        processed_plain_text=f"[文件] {payload['name']}",
                         storage_message=False, return_details=True,
                     )
-                try:
-                    result = await delivery
                     if await self._remember_song_delivery(result, song, stream_id):
                         return True
                 except Exception as exc:
@@ -1733,26 +1733,22 @@ class MusicPlugin(MaiBotPlugin):
             raise PlaylistError("无法核验这条消息的群管理身份。")
         if metadata.get("napcat_message_type") != "group":
             raise PlaylistError("当前消息来源不支持核验 QQ 群管理身份。")
-        if not all(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) for identifier in (group_id, user_id)):
+        if not qq_id(group_id) or not qq_id(user_id):
             raise PlaylistError("缺少有效的 QQ 群号或发送者 QQ 号，无法核验群管理身份。")
 
-        client_type = metadata.get("client_type")
-        if client_type is None:
-            adapter_id = "maibot-team.napcat-adapter"
-        elif client_type in ("napcat", "snowluma", "onebot_v11"):
-            adapter_id = "maibot-team.snowluma-adapter"
-        else:
+        adapter = qq_adapter_prefix(metadata, for_upload=False)
+        if adapter is None:
             raise PlaylistError("当前适配器不支持核验 QQ 群管理身份。")
 
         query_error = "未能核验当前群的管理身份，请检查 QQ 适配器连接及群成员查询权限。"
         try:
             async with asyncio.timeout(_GROUP_ROLE_TIMEOUT_SECONDS):
                 member = await self.ctx.api.call(
-                    f"{adapter_id}.adapter.napcat.group.get_group_member_info", version="1",
+                    f"{adapter}.group.get_group_member_info", version="1",
                     group_id=group_id, user_id=user_id, no_cache=True,
                 )
         except Exception as exc:
-            self.ctx.logger.warning("歌单群管理身份查询失败 (%s): %s", adapter_id, exc)
+            self.ctx.logger.warning("歌单群管理身份查询失败 (%s): %s", adapter, type(exc).__name__)
             raise PlaylistError(query_error) from exc
         if not isinstance(member, Mapping) or member.get("success") is False:
             raise PlaylistError(query_error)
@@ -1778,13 +1774,17 @@ class MusicPlugin(MaiBotPlugin):
         message_info = message.get("message_info") if isinstance(message, Mapping) else None
         metadata = message_info.get("additional_config") if isinstance(message_info, Mapping) else None
         relayed_by_plugin = isinstance(metadata, Mapping) and bool(metadata.get("relayed_by_plugin"))
+        qq_group = bool(group_id) and kwargs.get("platform") == "qq"
+        if qq_group:
+            # 合并身份不能共享添加者权限、候选或清空确认，也不能用归一 ID 查询实际群角色。
+            user_id = group_sender_qq_id(message_info, group_id, user_id) if isinstance(message_info, Mapping) else ""
         can_clear_private = (
             raw_group_id == "" and isinstance(message_info, Mapping) and message_info.get("group_info") is None
             and isinstance(metadata, Mapping)
         )
         check_group_manager = (
             partial(self._is_playlist_group_manager, metadata, group_id, user_id)
-            if command.action in {"移除", "清空", "确认清空"} and group_id and kwargs.get("platform") == "qq" else None
+            if command.action in {"移除", "清空", "确认清空"} and qq_group else None
         )
         try:
             with self._file_routes.command(kwargs):

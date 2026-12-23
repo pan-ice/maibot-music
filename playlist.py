@@ -136,7 +136,10 @@ class PlaylistFeature:
         can_clear_private: bool = False,
     ) -> Tuple[bool, str]:
         if not stream_id or not user_id:
-            return False, "缺少可信的会话或发送人 ID，无法操作歌单。"
+            reason = "无法核验当前会话或发送人身份，已停止操作歌单。"
+            if stream_id:
+                await self._send_text(reason, stream_id)
+            return False, reason
         now = time.monotonic()
         self._pages = {key: cursor for key, cursor in self._pages.items() if cursor.expires_at > now}
         self._choices = {key: choice for key, choice in self._choices.items() if choice.expires_at > now}

@@ -7,9 +7,8 @@ from typing import Any, Dict
 from unittest.mock import AsyncMock
 
 import asyncio
-import re
-
 import pytest
+import re
 
 from maibot_music_test_target import stream_upload
 from maibot_music_test_target.music_models import MusicPlaybackError
@@ -85,6 +84,7 @@ async def test_stage_audio_file_in_order(tmp_path: Path, windows: bool, suffix: 
     (False, {"status": "file_created"}), (True, {"file_size": 0}), (True, {"sha256": "bad"}),
     (True, {"received_chunks": 0}), (True, {"file_path": "/temp/not-the-upload.mp3"}),
     (True, {"file_path": "https://other.invalid/@name"}), (True, {"file_path": "/../@name"}),
+    (True, {"file_path": r"\temp\@name"}), (True, {"file_path": r"\\host\temp\@name"}),
     (True, {"file_name": "wrong.mp3"}), (True, {"status": "chunk_received"}),
 ])
 async def test_unconfirmed_stage_is_reset(
