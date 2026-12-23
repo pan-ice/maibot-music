@@ -107,15 +107,15 @@ async def test_bad_share_or_api_response_never_forwards_credentials_or_private_e
     assert "private-ticket" not in str(error.value) and _COOKIES["KuGoo"] not in str(error.value)
 
 
-@pytest.mark.parametrize("explicit", [{}, {"KuGoo": "KugooID=43&t=new-token", "kg_dfid": ""}])
-def test_legacy_cookie_migrates_only_playback_fields_and_keeps_explicit_edits(explicit: Dict[str, str]) -> None:
+@pytest.mark.parametrize("explicit", [{}, {"KuGoo": "KugooID=43&t=new-token", "kg_dfid": "", "auto_refresh": False}])
+def test_legacy_cookie_migrates_only_playback_fields_and_keeps_explicit_edits(explicit: Dict[str, str | bool]) -> None:
     plugin = MusicPlugin()
     config = plugin.build_default_config()
     config["plugin"]["config_version"] = "1.20.0"
     header = "; ".join(f"{name}={value}" for name, value in _COOKIES.items())
     config["kugou"] = {"cookie": f"Cookie: {header}; analytics=test-tracker", **explicit}
     normalized, changed = plugin.normalize_plugin_config(config)
-    assert changed and normalized["kugou"] == {**_COOKIES, **explicit}
+    assert changed and normalized["kugou"] == {**_COOKIES, "auto_refresh": True, **explicit}
     assert plugin.normalize_plugin_config(normalized) == (normalized, False)
     assert "kugou" in plugin.get_webui_config_schema()["sections"]["music"]["fields"]["platform_priority"]["choices"]
 

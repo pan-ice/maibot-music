@@ -3,6 +3,7 @@
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import thread_time
 from types import SimpleNamespace
 from typing import Any, Dict, Tuple
 from unittest.mock import AsyncMock
@@ -14,7 +15,7 @@ from maibot_sdk.context import PluginContext
 import pytest
 
 from maibot_music_test_target import playlist as playlist_module
-from maibot_music_test_target.music_models import SongInfo
+from maibot_music_test_target.music_models import MusicAPIResponseError, SongInfo
 from maibot_music_test_target.playlist import PLAYLIST_COMMAND_PATTERN, PlaylistCommand, PlaylistFeature, parse_playlist_command
 from maibot_music_test_target.playlist_store import PlaylistError, PlaylistStore
 from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
@@ -59,20 +60,20 @@ def playlist_plugin(feature: PlaylistFeature) -> MusicPlugin:
 
 async def invoke(
     feature: PlaylistFeature, action: str, argument: str = "", *,
-    user: str = "member", stream: str = "group", reply: str = "", operator: bool = False,
+    user: str = "member", stream: str = "group", reply: str = "",
 ) -> tuple[bool, str]:
     return await feature.handle(
-        PlaylistCommand(action, argument, reply), stream_id=stream, user_id=user, prefix="/", is_operator=operator,
+        PlaylistCommand(action, argument, reply), stream_id=stream, user_id=user, prefix="/", relayed_by_plugin=False,
     )
 
 
 async def invoke_qq_playlist(
     plugin: MusicPlugin, action: str, *, user_id: str = "10002", group_id: str = "20001", stream_id: str = "group",
-    metadata: Dict[str, str] | None = None,
+    metadata: Dict[str, str] | None = None, is_local_operator: bool = False,
 ) -> Tuple[bool, str, bool]:
     text = f"/歌单 {action}"
     return await plugin.handle_playlist_command(
-        stream_id, text=text, user_id=user_id, group_id=group_id, platform="qq",
+        stream_id, text=text, user_id=user_id, group_id=group_id, platform="qq", is_local_operator=is_local_operator,
         message={
             "raw_message": [{"type": "text", "data": text}],
             "message_info": {
@@ -89,10 +90,10 @@ def test_persistent_numbers_and_ownership(store: PlaylistStore) -> None:
     assert store.add("group", "member", song(2)) == (2, True)
     assert store.add("private", "other", song(99)) == (1, True)
     with pytest.raises(PlaylistError, match="添加者"):
-        store.remove("group", 1, "other", False)
+        store.remove("group", 1, "other")
 
-    store.remove("group", 1, "member", False)
-    store.remove("group", 2, "operator", True)
+    store.remove("group", 1, "member")
+    store.remove("group", 2, "admin", is_group_manager=True)
     reopened = PlaylistStore(store.path)
     reopened.initialize()
     assert reopened.add("group", "member", song(1)) == (3, True)
@@ -166,6 +167,40 @@ async def test_private_and_relayed_messages_cannot_use_group_manager_permission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["移除 1", "清空"])
+async def test_local_operator_flag_does_not_grant_group_management(
+    playlist_plugin: MusicPlugin, store: PlaylistStore, action: str,
+) -> None:
+    store.add("group", "10001", song(1))
+    member = {"group_id": 20001, "user_id": 10002, "role": "member"}
+    playlist_plugin.ctx.call_host_method = AsyncMock(return_value={"success": True, "result": member})
+
+    success, text, consumed = await invoke_qq_playlist(playlist_plugin, action, is_local_operator=True)
+    assert not success and consumed and "群主" in text
+    assert store.get("group", 1).song == song(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["移除 1", "清空", "确认清空"])
+async def test_relayed_message_cannot_remove_or_clear_tracks(
+    playlist_plugin: MusicPlugin, store: PlaylistStore, action: str,
+) -> None:
+    store.add("group", "10002", song(1))
+    member = {"group_id": 20001, "user_id": 10002, "role": "owner"}
+    call_host = AsyncMock(return_value={"success": True, "result": member})
+    playlist_plugin.ctx.call_host_method = call_host
+    if action == "确认清空":
+        assert (await invoke_qq_playlist(playlist_plugin, "清空"))[0]
+        call_host.reset_mock()
+    success, _, consumed = await invoke_qq_playlist(
+        playlist_plugin, action, metadata={"relayed_by_plugin": "some.plugin"},
+    )
+    assert not success and consumed
+    call_host.assert_not_awaited()
+    assert store.get("group", 1).song == song(1)
+
+
+@pytest.mark.asyncio
 async def test_group_member_lookup_failure_does_not_prevent_the_adder_from_removing(
     playlist_plugin: MusicPlugin, store: PlaylistStore,
 ) -> None:
@@ -182,13 +217,14 @@ async def test_group_member_lookup_failure_does_not_prevent_the_adder_from_remov
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["owner", "admin"])
 async def test_clear_requires_a_separate_confirmation_in_the_same_user_and_group(
-    playlist_plugin: MusicPlugin, store: PlaylistStore,
+    playlist_plugin: MusicPlugin, store: PlaylistStore, role: str,
 ) -> None:
     store.add("group", "10001", song(1))
     store.add("group", "10001", song(2))
     store.add("another-group", "10001", song(3))
-    call_host = AsyncMock(return_value={"success": True, "result": {"group_id": 20001, "user_id": 10002, "role": "admin"}})
+    call_host = AsyncMock(return_value={"success": True, "result": {"group_id": 20001, "user_id": 10002, "role": role}})
     playlist_plugin.ctx.call_host_method = call_host
 
     success, text, _ = await invoke_qq_playlist(playlist_plugin, "清空")
@@ -221,7 +257,7 @@ async def test_clear_rejects_outdated_requests_and_rechecks_permissions(
     if state == "expired":
         clock.now = 61
     elif state == "changed":
-        store.remove("group", 1, "10001", False)
+        store.remove("group", 1, "10001")
         store.add("group", "10001", song(2))
     else:
         member["role"] = "member"
@@ -364,6 +400,35 @@ async def test_exact_reference_and_share_url(
     delivery.play.assert_not_awaited()
 
 
+@pytest.mark.parametrize("text", [
+    "/歌单", "#歌单 添加 歌名", "@歌单 搜索 作品", "[回复原消息]/歌单",
+    "@机器人 /歌单", "@小 麦 Bot   #歌单 搜索 多词歌名", "@小 麦\r\n  !歌单 添加",
+    "[回复了机器人: [图片]\n第二行] @小 麦 /歌单 添加",
+    "[回复预览] @旧昵称\n内容结束] @小 麦 /歌单 添加",
+    "[回复预览] @旧昵称 结束]\n @小 麦 /歌单 添加",
+    "[回复原消息] @小 麦 /歌单 添加 [现场版] @歌手",
+])
+def test_playlist_command_pattern_accepts_rendered_commands(text: str) -> None:
+    assert re.fullmatch(PLAYLIST_COMMAND_PATTERN, text)
+
+
+@pytest.mark.parametrize("text", [
+    "聊天里提到 /歌单", "歌单", "//歌单", "/歌单外", "[回复 /歌单 添加]", "@机器人/歌单",
+    "@机器人\n普通消息 /歌单", "[回复预览] @机器人 /歌单外",
+])
+def test_playlist_command_pattern_rejects_non_commands(text: str) -> None:
+    assert not re.match(PLAYLIST_COMMAND_PATTERN, text)
+
+
+def test_playlist_command_pattern_rejects_long_messages_without_excessive_backtracking() -> None:
+    pattern = re.compile(PLAYLIST_COMMAND_PATTERN)
+    messages = ("@机器人" + " " * 5000 + "/歌单外", "[回复" + "] @昵称" * 3000 + " /歌单外")
+    started = thread_time()
+    for text in messages:
+        assert not pattern.match(text)
+    assert thread_time() - started < 0.1
+
+
 def test_quoted_text_cannot_execute_a_command() -> None:
     reply = {"type": "reply", "data": {"target_message_id": "receipt-id", "target_message_content": "/歌单 移除 1"}}
     rendered = "[回复了机器人: /歌单 移除 1] /歌单 添加"
@@ -432,3 +497,37 @@ async def test_add_share_link_is_not_intercepted_by_auto_play(
     assert store.get("group", 1).song == song(103)
     plugin._send_song.assert_not_awaited()
     delivery.play.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_qq_link_can_be_saved_and_exported_when_song_detail_times_out(
+    playlist_plugin: MusicPlugin, feature: PlaylistFeature, store: PlaylistStore, delivery: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    song_id = "0039MnYb0qxYhV"
+    url = f"https://y.qq.com/n/ryqq/songDetail/{song_id}"
+    detail = AsyncMock(side_effect=MusicAPIResponseError("QQ音乐歌曲详情查询超时"))
+    monkeypatch.setattr(playlist_plugin, "_get_api", lambda: SimpleNamespace(get_qq_song_detail=detail))
+    monkeypatch.setattr(feature, "_resolve_link", playlist_plugin._playlist_song_from_link)
+
+    success, text, consumed = await invoke_qq_playlist(playlist_plugin, f"添加 {url}")
+    assert success and consumed and song_id in text
+    detail.assert_awaited_once_with(song_id)
+    assert store.get("group", 1).song == SongInfo(song_id, "", "", "", "qq")
+    assert url in store.export("group").decode("utf-8")
+    assert song_id in caplog.text and "查询超时" in caplog.text
+    delivery.play.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_qq_playlist_link_uses_only_matching_song_detail(
+    playlist_plugin: MusicPlugin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    song = SongInfo("0039MnYb0qxYhV", "作品", "示例歌手", "专辑", "qq", media_id="media")
+    detail = AsyncMock(side_effect=[song, SongInfo("other", "另一首", "", "", "qq"), RuntimeError("内部错误")])
+    monkeypatch.setattr(playlist_plugin, "_get_api", lambda: SimpleNamespace(get_qq_song_detail=detail))
+    url = f"https://y.qq.com/n/ryqq/songDetail/{song.song_id}"
+    assert await playlist_plugin._playlist_song_from_link(url) == song
+    assert await playlist_plugin._playlist_song_from_link(url) == SongInfo(song.song_id, "", "", "", "qq")
+    with pytest.raises(RuntimeError, match="内部错误"):
+        await playlist_plugin._playlist_song_from_link(url)

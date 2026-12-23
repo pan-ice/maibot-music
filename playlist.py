@@ -22,7 +22,16 @@ from .playlist_store import (
 )
 from .url_parser import extract_urls
 
-PLAYLIST_COMMAND_PATTERN = r"(?s)^(?:\[回复.*\]\s*)?(?:@[^\r\n]+\s+)?\S歌单(?:\s+.*)?$"
+# 宿主同步匹配命令。每行只从首个「] @」扫描一次昵称，避免回复预览中的重复片段触发反复回溯。
+PLAYLIST_COMMAND_PATTERN = (
+    r"(?s)^(?:"
+    r"(?:\[回复.*\]\s*+)?"  # 普通命令或仅带回复预览
+    r"|(?:@"
+    r"|\[回复.*\][^\S\r\n]*+[\r\n]\s*+@"  # 回复预览与 @ 之间有换行
+    r"|\[回复(?:[^\r\n]*+[\r\n])*(?>[^\r\n]*?\][^\S\r\n]*+@))"
+    r"[^\r\n]+(?:[^\S\r\n]|[\r\n]\s*+)"  # 昵称可以含空格，同一行只需留最后一个空白作分隔
+    r")\S歌单(?:\s.*)?$"
+)
 PLAYLIST_EXPORT_FILENAME = "歌单.txt"
 _COMMAND = re.compile(r"(?P<prefix>\S)歌单(?:\s+(?P<action>\S+)(?:\s+(?P<argument>.*))?)?", re.DOTALL)
 _STATE_TTL = 300
@@ -120,7 +129,7 @@ class PlaylistFeature:
         self._locks: WeakValueDictionary[Tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 
     async def handle(
-        self, command: PlaylistCommand, *, stream_id: str, user_id: str, prefix: str, is_operator: bool,
+        self, command: PlaylistCommand, *, stream_id: str, user_id: str, prefix: str, relayed_by_plugin: bool,
         check_group_manager: Callable[[], Awaitable[bool]] | None = None,
         can_clear_private: bool = False,
     ) -> Tuple[bool, str]:
@@ -133,13 +142,15 @@ class PlaylistFeature:
         key = (stream_id, user_id)
         async with self._locks.setdefault(key, asyncio.Lock()):
             try:
-                return await self._execute(command, key, prefix, is_operator, check_group_manager, can_clear_private)
+                if relayed_by_plugin and command.action in {"移除", "清空", "确认清空"}:
+                    raise PlaylistError("移除曲目或清空歌单需要本人直接发送命令。")
+                return await self._execute(command, key, prefix, check_group_manager, can_clear_private)
             except (PlaylistError, MusicAPIResponseError) as exc:
                 await self._send_text(str(exc), stream_id)
                 return False, str(exc)
 
     async def _execute(
-        self, command: PlaylistCommand, key: Tuple[str, str], prefix: str, is_operator: bool,
+        self, command: PlaylistCommand, key: Tuple[str, str], prefix: str,
         check_group_manager: Callable[[], Awaitable[bool]] | None,
         can_clear_private: bool,
     ) -> Tuple[bool, str]:
@@ -164,17 +175,17 @@ class PlaylistFeature:
         elif action == "移除":
             number = _number(argument)
             try:
-                await asyncio.to_thread(self.store.remove, stream_id, number, user_id, is_operator)
+                await asyncio.to_thread(self.store.remove, stream_id, number, user_id)
             except PlaylistPermissionError as exc:
                 if check_group_manager is None:
                     raise
                 if not await check_group_manager():
                     raise PlaylistError("只有这首歌的添加者或本群群主、管理员可以移除它。") from exc
-                await asyncio.to_thread(self.store.remove, stream_id, number, user_id, True)
+                await asyncio.to_thread(self.store.remove, stream_id, number, user_id, is_group_manager=True)
             text = f"已移除 #{number}，其他曲目的编号不变。"
         elif action in {"清空", "确认清空"}:
             return await self._clear_playlist(
-                key, prefix, confirm=action == "确认清空", can_clear=is_operator or can_clear_private,
+                key, prefix, confirm=action == "确认清空", can_clear_private=can_clear_private,
                 check_group_manager=check_group_manager,
             )
         elif action == "播放":
@@ -193,14 +204,14 @@ class PlaylistFeature:
         return await self._send_text(text, stream_id), text
 
     async def _clear_playlist(
-        self, key: Tuple[str, str], prefix: str, *, confirm: bool, can_clear: bool,
+        self, key: Tuple[str, str], prefix: str, *, confirm: bool, can_clear_private: bool,
         check_group_manager: Callable[[], Awaitable[bool]] | None,
     ) -> Tuple[bool, str]:
         stream_id, _ = key
         pending = self._clear_requests.pop(key, None)
         if confirm and (pending is None or pending.expires_at <= time.monotonic()):
             raise PlaylistError(f"没有待确认的清空请求，或请求已过期。请先发送 {prefix}歌单 清空。")
-        if not can_clear and (check_group_manager is None or not await check_group_manager()):
+        if not can_clear_private and (check_group_manager is None or not await check_group_manager()):
             raise PlaylistError("群歌单只能由本群群主或管理员清空；私聊只能清空自己的歌单。")
 
         if confirm:

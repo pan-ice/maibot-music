@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Set
+from pathlib import Path
+from ssl import SSLContext
+from typing import Any, Dict, List, Literal, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -15,9 +18,22 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import httpx
 
 from .album_access import netease_album_ownership, positive_price, qq_album_ownership
+from .credential_fields import CREDENTIAL_FIELDS
+from .credential_refresh import (
+    CredentialRefresh,
+    CredentialRefreshError,
+    CredentialStore,
+    LoginRequired,
+    RefreshUpdate,
+    is_cookie_value,
+    issued_cookie,
+    refresh_http_client,
+    response_object,
+)
 from .kugou_playback import KugouAudio, KugouPlayback
-from .music_models import AlbumOwnership, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo
-from .platforms import PUBLIC_PLATFORMS
+from .music_models import AlbumOwnership, MusicAPIResponseError, MusicPlatformUnavailable, MusicPlaybackError, SongInfo
+from .platform_refresh import refresh_bilibili, refresh_kugou, refresh_qq
+from .platforms import PLATFORM_NAMES, PUBLIC_PLATFORMS
 from .public_sources import PublicMusicSources
 from .url_parser import QQ_SONG_PAGE_TEMPLATE, kugou_audio_format, public_song_page, qq_album_cover_url, split_http_url
 
@@ -73,6 +89,7 @@ _NETEASE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://music.163.com/",
 }
+_NETEASE_REFRESH_PATH = "/api/login/token/refresh"
 
 # 网易云音乐请求头 — 移动端 eapi
 _EAPI_HEADERS = {
@@ -279,6 +296,7 @@ class MusicSearchClient:
         napcat_token: NapCat HTTP API 访问令牌。
         bilibili_sessdata: B 站取源时使用的 SESSDATA。
         kugou_cookies: 仅供酷狗官方播放接口使用的具名 Cookie 值。
+        verify: 插件预加载的 TLS 验证上下文，独立使用时由 HTTPX 加载默认证书。
     """
 
     def __init__(
@@ -290,10 +308,14 @@ class MusicSearchClient:
         *,
         bilibili_sessdata: str = "",
         kugou_cookies: Dict[str, str] | None = None,
+        verify: SSLContext | Literal[True] = True,
     ) -> None:
-        self._kugou_client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT, follow_redirects=False, trust_env=False)
+        self._kugou_client = httpx.AsyncClient(
+            timeout=_REQUEST_TIMEOUT, follow_redirects=False, trust_env=False, verify=verify,
+        )
         self._kugou = KugouPlayback(self._kugou_client, kugou_cookies or {})
-        self._netease_cookie = netease_cookie or {}
+        self._netease_cookie = dict(netease_cookie or {})
+        self._credential_refreshers: Dict[str, CredentialRefresh] = {}
         self._qq_cookie = {key: value.strip() for key, value in (qq_cookie or {}).items()}
         self._napcat_url = napcat_url.strip().rstrip("/")
         self._napcat_token = napcat_token.strip()
@@ -324,6 +346,7 @@ class MusicSearchClient:
         # 搜索和播放地址接口必须共享网易云会话，确保搜索响应设置的
         # NMTID 等 Cookie 能用于首次 EAPI 播放地址请求。
         self._netease_client = httpx.AsyncClient(
+            verify=verify,
             headers=_NETEASE_HEADERS,
             cookies=netease_cookies,
             timeout=_REQUEST_TIMEOUT,
@@ -333,13 +356,16 @@ class MusicSearchClient:
         )
         # QQ 音乐搜索、歌曲详情和播放资源请求都需要用户配置的登录态。
         self._qq_client = httpx.AsyncClient(
+            verify=verify,
             headers=_QQ_HEADERS,
             cookies=qq_cookies,
             timeout=_REQUEST_TIMEOUT,
             # 同上：QQ 音乐同样是国内站点，走代理会被判成海外 IP
             trust_env=False,
         )
-        self._public_sources = PublicMusicSources(_REQUEST_TIMEOUT, bilibili_sessdata=bilibili_sessdata)
+        self._public_sources = PublicMusicSources(
+            _REQUEST_TIMEOUT, bilibili_sessdata=bilibili_sessdata, verify=verify,
+        )
         # NapCat HTTP API 客户端（用于获取消息原始 JSON 解析音乐卡片）
         napcat_headers: dict[str, str] = {"Content-Type": "application/json"}
         if self._napcat_token:
@@ -347,27 +373,110 @@ class MusicSearchClient:
         self._napcat_client: httpx.AsyncClient | None = None
         if self._napcat_url:
             self._napcat_client = httpx.AsyncClient(
+                verify=verify,
                 base_url=self._napcat_url,
                 headers=napcat_headers,
                 timeout=_REQUEST_TIMEOUT,
                 trust_env=False,
             )
 
+    def credential_store(self, platform: str) -> CredentialStore | None:
+        worker = self._credential_refreshers.get(platform)
+        return worker.store if worker is not None else None
+
+    def refresh_status(self, platform: str) -> Dict[str, Any] | None:
+        """读取指定平台的续期任务快照，不发起网络请求。"""
+        worker = self._credential_refreshers.get(platform)
+        if worker is None:
+            return None
+        status = worker.status()
+        if platform == "bilibili" and status["state"] == "unchanged":
+            status["message"] = "B 站返回当前无需续期。"
+        return status
+
+    async def start_netease_refresh(self, path: Path) -> None:
+        if self._netease_cookie.get("MUSIC_U"):
+            await self.start_platform_refresh("163", path, {
+                "MUSIC_U": self._netease_cookie["MUSIC_U"], "__csrf": self._netease_cookie.get("__csrf", ""),
+            })
+
+    async def start_platform_refresh(self, platform: str, path: Path, values: Dict[str, str]) -> None:
+        if platform in self._credential_refreshers:
+            return
+        refresh, apply = {
+            "163": (self._request_netease_refresh, self._apply_netease_cookie),
+            "qq": (refresh_qq, self._apply_qq_cookie),
+            "bilibili": (refresh_bilibili, self._apply_bilibili_cookie),
+            "kugou": (refresh_kugou, self._kugou.update_cookies),
+        }[platform]
+        required = CREDENTIAL_FIELDS[platform].required
+        worker = CredentialRefresh(PLATFORM_NAMES[platform], path, values, required, refresh, apply)
+        self._credential_refreshers[platform] = worker
+        await worker.start()
+
+    def _apply_netease_cookie(self, cookies: Dict[str, str]) -> None:
+        jar = self._netease_client.cookies
+        for name in ("MUSIC_U", "__csrf"):
+            jar.delete(name)
+            if name in cookies:
+                jar.set(name, cookies[name], domain=".music.163.com", path="/")
+        self._netease_cookie = cookies
+
+    def _apply_qq_cookie(self, values: Dict[str, str]) -> None:
+        jar = self._qq_client.cookies
+        self._qq_cookie = {name: values[name] for name in ("uin", "qqmusic_key")}
+        for name, value in self._qq_cookie.items():
+            jar.delete(name)
+            jar.set(name, value, domain=".qq.com", path="/")
+
+    def _apply_bilibili_cookie(self, values: Dict[str, str]) -> None:
+        self._public_sources.update_bilibili_sessdata(values["SESSDATA"])
+
+    async def _request_netease_refresh(self, values: Dict[str, str]) -> RefreshUpdate:
+        csrf = values.get("__csrf", "")
+        params = _eapi_encrypt(_NETEASE_REFRESH_PATH, {
+            "cookieToken": values["MUSIC_U"], "csrf_token": csrf,
+        })
+        headers = {**_NETEASE_HEADERS, "User-Agent": _EAPI_HEADERS["User-Agent"]}
+        async with refresh_http_client(headers, cookies=values) as client:
+            response = await client.post("https://music.163.com/eapi/login/token/refresh", data={"params": params})
+        code = response_object(response).get("code")
+        if type(code) is not int:
+            raise CredentialRefreshError("响应缺少业务码")
+        if code in (301, 401):
+            raise LoginRequired
+        if code != 200:
+            raise CredentialRefreshError(f"请求未成功，业务码 {code}")
+
+        music_u = issued_cookie(response, "MUSIC_U")
+        refreshed_csrf = issued_cookie(response, "__csrf")
+        if not is_cookie_value(music_u):
+            raise CredentialRefreshError("响应未下发有效的 MUSIC_U")
+        return RefreshUpdate({"MUSIC_U": music_u, "__csrf": csrf if refreshed_csrf is None else refreshed_csrf})
+
     async def close(self) -> None:
         """关闭 HTTP 客户端。"""
-        for client in (
-            self._netease_client,
-            self._qq_client,
-            self._kugou_client,
-            self._napcat_client,
-        ):
-            if client is None:
-                continue
-            try:
-                await client.aclose()
-            except Exception:
-                pass
-        await self._public_sources.close()
+        try:
+            outcomes = await asyncio.gather(
+                *(worker.close() for worker in self._credential_refreshers.values()), return_exceptions=True,
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, Exception):
+                    logger.warning("凭证续期任务异常结束：%s", type(outcome).__name__)
+        finally:
+            for client in (
+                self._netease_client,
+                self._qq_client,
+                self._kugou_client,
+                self._napcat_client,
+            ):
+                if client is None:
+                    continue
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+            await self._public_sources.close()
 
     async def search(self, query: str, platform: str, limit: int = 5) -> list[SongInfo]:
         """搜索歌曲。
@@ -1379,3 +1488,28 @@ class MusicSearchClient:
             return None
 
         return data
+
+
+async def resolve_audio_source(
+    api: MusicSearchClient, song: SongInfo, *, mp3_only: bool,
+) -> Tuple[str, str | None, List[str]]:
+    """为语音发送和控制台播放取得缓存标识、音频地址与同一音轨的备用地址。"""
+    if song.platform == "bilibili":
+        audio_urls = await api.get_bilibili_audio_urls(song.song_id)
+        if not audio_urls:
+            raise MusicPlaybackError("B 站未提供所选分 P 可用的完整 M4A 音轨。")
+        audio_url, *backup_urls = audio_urls
+        return song.song_id, audio_url, backup_urls
+    if song.platform == "kugou":
+        source = await api.get_kugou_audio(song.song_id)
+        return source.song_id, source.url, []
+
+    # QQ 音乐专辑曲目的 songmid 和 strMediaMid 通常不同，
+    # 如果 media_id 为空则通过详情接口补查，避免构造错误的播放 filename
+    media_id = song.media_id
+    if song.platform == "qq" and not media_id:
+        detail = await api.get_qq_song_detail(song.song_id)
+        if detail:
+            media_id = detail.media_id
+    url = await api.get_song_url(song.song_id, song.platform, media_id, mp3_only=mp3_only)
+    return song.song_id, url, []

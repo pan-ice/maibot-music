@@ -360,16 +360,18 @@ class MusicAudioCache:
     def _cleanup_sync(self) -> None:
         now = time.time()
         for path in self.storage_dir.iterdir():
+            # 切换共享目录时只清理插件命名的缓存，不能将其他下载任务、歌曲或链接当作缓存。
+            partial = path.name.endswith(".part")
+            if not self._has_cache_media_filename(path.with_suffix("") if partial else path):
+                continue
             if path.is_symlink():
                 path.unlink(missing_ok=True)
                 continue
             if not path.is_file():
                 continue
-            if path.name.endswith(".part"):
+            if partial:
                 if now - path.stat().st_mtime > 3600:
                     path.unlink(missing_ok=True)
-                continue
-            if not self._has_cache_media_filename(path):
                 continue
             if path.absolute() in self._active_paths:
                 continue
@@ -413,7 +415,7 @@ class MusicAudioCache:
     def _has_cache_media_filename(path: Path) -> bool:
         suffix = path.suffix.lower()
         return (
-            suffix == ".mp3"
+            (suffix == ".mp3" and path.name.startswith(("163_", "qq_", "kugou_")))
             or (suffix == ".m4a" and path.name.startswith(_M4A_CACHE_PREFIXES))
             or (suffix == ".mp4" and path.name.startswith("bilibili_"))
         )

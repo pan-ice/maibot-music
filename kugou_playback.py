@@ -119,6 +119,9 @@ class _Recording:
 class KugouPlayback:
     def __init__(self, client: httpx.AsyncClient, cookies: Mapping[str, str]) -> None:
         self._client = client
+        self.update_cookies(cookies)
+
+    def update_cookies(self, cookies: Mapping[str, str]) -> None:
         self._cookie = ""
         if cookies.get("KuGoo"):
             self._cookie = "; ".join(f"{name}={cookies[name]}" for name in KUGOU_COOKIE_NAMES if cookies.get(name))

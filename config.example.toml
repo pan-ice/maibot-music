@@ -1,9 +1,9 @@
 [plugin]
 enabled = true
-config_version = "1.25.0"
+config_version = "1.27.0"
 
 [music]
-platform_priority = []   # 示例：["qq", "163"]；仅可加入已填写 Cookie 的平台，未加入的不自动搜索
+platform_priority = []   # 示例：["qq", "163"]；不填 Cookie 也可排序，搜索或播放失败时按顺序尝试后续平台
 command_prefix = "/"   # 命令前缀，如 / 或 #
 auto_parse_url = true
 auto_parse_bilibili_url = false   # 默认不自动响应普通 B 站视频分享
@@ -28,18 +28,32 @@ cache_download_timeout_seconds = 30
 [netease]
 MUSIC_U = ""        # 登录凭证，用于获取高音质
 csrf_token = ""     # __csrf CSRF 令牌，与 MUSIC_U 配对
+auto_refresh = true  # 【测试项】直连网易云尝试续期，换发的 Cookie 单独保存在插件数据目录
 
 [qq]
 uin = ""                # QQ音乐登录账号，搜索必需
 qqmusic_key = ""        # QQ音乐登录凭证，搜索必需，账号权益影响可播放范围
+auto_refresh = true     # 【测试项】有同次登录的两个刷新字段才会续期
+refresh_key = ""        # 登录响应中的 refresh_key
+refresh_token = ""      # 登录响应中的 refresh_token
+openid = ""             # 登录响应中的 openid，可选
+unionid = ""            # 登录响应中的 unionid，可选
+access_token = ""       # 登录响应中的 access_token，可选
+login_type = 0          # 登录响应中的 loginType，0 为按密钥类型推断
+expired_at = 0          # 登录响应中的 expired_at，可选
 
 [kugou]
-KuGoo = ""    # 登录播放、加入点歌优先级所需；只填完整原值，不带 KuGoo=，保留原编码
+KuGoo = ""    # 发送酷狗语音或可播卡时需要；只填完整原值，不带 KuGoo=，保留原编码
 kg_mid = ""   # 可选，只填同一浏览器中 kg_mid 的值
 kg_dfid = ""  # 可选，只填同一浏览器中 kg_dfid 的值
+auto_refresh = true  # 【测试项】沿用官网自动登录，只有换发完整 KuGoo 才会替换
 
 [bilibili]
-sessdata = ""  # B 站 Cookie 中的 SESSDATA；充电专属须使用已有观看权的账号
+sessdata = ""  # 选填。留空可播放公开投稿。播放充电专属投稿时，请从有观看权限的账号复制 SESSDATA 值
+auto_refresh = true  # 【测试项】使用同一次登录的 bili_jct 和 ac_time_value 尝试续期
+bili_jct = ""  # 同一次登录的 Cookie
+ac_time_value = ""  # 同一次登录后 localStorage 中的刷新令牌，不在 Cookie 里
+dedeuserid = ""  # 同一次登录的 DedeUserID Cookie，可选
 output_mode = "inherit"
 
 [napcat]

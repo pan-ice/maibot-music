@@ -10,7 +10,9 @@ import json
 import pytest
 
 from maibot_music_test_target.artist_matching import ArtistMatch, match_artist, match_credits
-from maibot_music_test_target.music_models import AlbumOwnership, MusicAPIResponseError, SongInfo, normalized_song_text
+from maibot_music_test_target.music_models import (
+    AlbumOwnership, BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, SongInfo, normalized_song_text,
+)
 from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
 from maibot_music_test_target.song_ranking import SongSortStrategy
 
@@ -493,7 +495,7 @@ async def test_llm_tool_does_not_retry_other_songs_when_selected_song_fails(musi
     ]
 
 
-def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollment() -> None:
+def test_priority_schema_offers_all_platforms_without_network_or_implicit_enrollment() -> None:
     plugin = MusicPlugin()
     plugin._get_api = Mock(side_effect=AssertionError("配置检查不应联网"))
     config = plugin.build_default_config()
@@ -502,12 +504,11 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
     config["qishui"] = {"search_api_key": "other-token"}
     config["napcat"]["http_token"] = "other-token"
 
-    for music_u, uin, key, kugou_login, sessdata, eligible in [
-        ("  ", "10001", "", "  ", "  ", []), ("expired", "", "key-only", "", "", ["163"]),
-        ("", "10001", "not-a-valid-key", "", "", ["qq"]),
-        ("", "", "", "expired-kugou-login", "", ["kugou"]),
-        ("", "", "", "", "expired-bilibili-session", ["bilibili"]),
-        ("expired", "10001", "expired", "expired", "SESSDATA=expired%2Cvalue", ["163", "qq", "kugou", "bilibili"]),
+    for music_u, uin, key, kugou_login, sessdata in [
+        ("", "", "", "", ""),
+        ("  ", "10001", "", "  ", "  "),
+        ("expired", "", "key-only", "", ""),
+        ("expired", "10001", "expired", "expired", "SESSDATA=expired%2Cvalue"),
     ]:
         config["netease"] = {"MUSIC_U": music_u}
         config["qq"] = {"uin": uin, "qqmusic_key": key}
@@ -520,8 +521,8 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
         sections = plugin.get_webui_config_schema()["sections"]
         field = sections["music"]["fields"]["platform_priority"]
         assert field["type"] == "select" and field["multiple"]
-        assert field["choices"] == eligible
-        assert field["disabled"] is (not eligible)
+        assert field["choices"] == ["163", "qq", "kugou", "bilibili"]
+        assert not field.get("disabled")
 
     assert list(sections) == sorted(sections, key=lambda name: sections[name]["order"]) == [
         "plugin", "music", "netease", "qq", "kugou", "bilibili", "napcat",
@@ -541,7 +542,7 @@ def test_priority_schema_uses_saved_cookies_without_network_or_implicit_enrollme
     ({}, ""), ({"KuGoo": "saved-login"}, "saved-login"), ({"cookie": "KuGoo=saved-login"}, "saved-login"),
     ({"cookie": "KuGoo=saved-login", "KuGoo": "  "}, ""),
 ])
-def test_legacy_kugou_priority_depends_on_migrated_login(
+def test_legacy_kugou_priority_is_preserved_with_or_without_migrated_login(
     credentials: Dict[str, str], expected_login: str,
 ) -> None:
     plugin = MusicPlugin()
@@ -558,32 +559,38 @@ def test_legacy_kugou_priority_depends_on_migrated_login(
 
     sections = plugin.get_webui_config_schema()["sections"]
     assert changed
-    assert normalized["kugou"] == {"KuGoo": expected_login, "kg_mid": "", "kg_dfid": ""}
+    assert normalized["kugou"] == {"KuGoo": expected_login, "kg_mid": "", "kg_dfid": "", "auto_refresh": True}
     kugou_fields = sections["kugou"]["fields"]
-    assert list(kugou_fields) == ["KuGoo", "kg_mid", "kg_dfid"]
-    assert all(field["input_type"] == "password" for field in kugou_fields.values())
-    assert normalized["music"]["platform_priority"] == (["bilibili", "kugou", "qq"] if expected_login else ["bilibili", "qq"])
-    assert sections["music"]["fields"]["platform_priority"]["choices"] == (
-        ["qq", "kugou", "bilibili"] if expected_login else ["qq", "bilibili"]
-    )
+    assert list(kugou_fields) == ["KuGoo", "kg_mid", "kg_dfid", "auto_refresh"]
+    assert all(kugou_fields[name]["input_type"] == "password" for name in ("KuGoo", "kg_mid", "kg_dfid"))
+    assert normalized["music"]["platform_priority"] == ["bilibili", "kugou", "qq"]
+    assert sections["music"]["fields"]["platform_priority"]["choices"] == ["163", "qq", "kugou", "bilibili"]
     plugin._get_api.assert_not_called()
 
 
-@pytest.mark.parametrize(("priority", "music_u", "uin", "key", "reason"), [
-    (["163"], "  ", "", "", "MUSIC_U"), (["qq"], "", "", "test-secret", "uin 和 qqmusic_key"),
-    (["qq"], "", "10001", "  ", "uin 和 qqmusic_key"), (["qq", "qq"], "", "10001", "test-secret", "重复"),
-    (["bilibili"], "", "", "", "SESSDATA"), (["kugou"], "", "", "", "KuGoo"),
-    (["qishui"], "", "", "", "platform_priority"),
+@pytest.mark.parametrize(("uin", "key"), [("", ""), ("10001", "  "), ("", "test-key")])
+def test_priority_accepts_guest_platforms_and_incomplete_credentials(uin: str, key: str) -> None:
+    plugin = MusicPlugin()
+    config = plugin.build_default_config()
+    order = ["bilibili", "qq", "163", "kugou"]
+    config["music"]["platform_priority"] = order
+    config["qq"].update(uin=uin, qqmusic_key=key)
+    plugin.set_plugin_config(config)
+    assert plugin.config.music.platform_priority == order
+
+
+@pytest.mark.parametrize(("priority", "reason"), [
+    (["qq", "qq"], "重复"), (["qishui"], "platform_priority"),
 ])
-def test_priority_rejects_ineligible_platforms_without_exposing_credentials(
-    priority: List[str], music_u: str, uin: str, key: str, reason: str,
+def test_priority_rejects_duplicate_or_unknown_platforms_without_exposing_credentials(
+    priority: List[str], reason: str,
 ) -> None:
     plugin = MusicPlugin()
     config = plugin.build_default_config()
     config.update(
-        music={"platform_priority": priority}, qq={"uin": uin, "qqmusic_key": key},
+        music={"platform_priority": priority}, qq={"uin": "10001", "qqmusic_key": "test-secret"},
         kugou={"kg_mid": "test-secret", "kg_dfid": "test-secret"},
-        netease={"MUSIC_U": music_u, "csrf_token": "test-secret"},
+        netease={"MUSIC_U": "test-secret", "csrf_token": "test-secret"},
     )
     with pytest.raises(ValueError, match=reason) as error:
         plugin.normalize_plugin_config(config)
@@ -634,6 +641,86 @@ async def test_next_listed_platform_is_searched_if_first_has_no_results(
     assert result["content"] == f"已发送网易云音乐可播卡：{_SONGS[1].display()}"
     assert music_plugin._api.search.await_args_list == [call("测试", "qq", limit=5), call("测试", "163", limit=5)]
     music_plugin._send_song.assert_awaited_once_with(_SONGS[1], "stream", silent=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("play_mode", ["card", "voice"])
+async def test_guest_order_skips_login_only_platforms_before_presenting_choices(
+    music_plugin: MusicPlugin, play_mode: Literal["card", "voice"],
+) -> None:
+    config = music_plugin.build_default_config()
+    config["music"].update(platform_priority=["qq", "kugou", "163"], play_mode=play_mode)
+    music_plugin.set_plugin_config(config)
+    music_plugin._api.search.side_effect = [MusicPlatformUnavailable("QQ音乐搜索需要登录"), list(_SONGS[:2])]
+
+    assert (await music_plugin.handle_music_command(stream_id="stream", text="/点歌 测试"))[0]
+    assert music_plugin._api.search.await_args_list == [call("测试", "qq", limit=5), call("测试", "163", limit=5)]
+    assert _SONGS[1].display() in music_plugin.ctx.send.text.await_args.args[0]
+    assert (await music_plugin.handle_select_command(stream_id="stream", text="/选歌 2"))[0]
+    music_plugin._send_song.assert_awaited_once_with(_SONGS[1], "stream", silent=True)
+    music_plugin.ctx.send.text.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_guest_source_failure_only_looks_forward_and_skips_unplayable_kugou(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.platform_priority = ["bilibili", "163", "kugou", "qq"]
+    music_plugin.config.music.play_mode = "voice"
+    music_plugin.config.netease.MUSIC_U = ""
+    selected = SongInfo("001", "晴天", "周杰伦", "", "163")
+    alternate = SongInfo("002", selected.name, selected.artists, "", "qq")
+    music_plugin._api.search.side_effect = [[], [selected], [selected], [alternate]]
+    music_plugin._send_song.side_effect = [MusicPlatformUnavailable("当前音源不可用"), True]
+
+    result = await music_plugin.handle_search_music(query="晴天", stream_id="stream")
+    assert "已发送QQ音乐音频" in result["content"]
+    assert music_plugin._api.search.await_args_list == [
+        call("晴天", "bilibili", limit=5), call("晴天", "163", limit=5),
+        call("晴天 周杰伦", "163", limit=5), call("晴天 周杰伦", "qq", limit=5),
+    ]
+    assert music_plugin._send_song.await_args_list == [
+        call(selected, "stream", silent=True), call(alternate, "stream", silent=True),
+    ]
+    music_plugin.ctx.send.text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_guest_bilibili_access_failure_retries_original_keyword_only_for_automatic_search(
+    music_plugin: MusicPlugin, explicit: bool,
+) -> None:
+    music_plugin.config.music.platform_priority = ["bilibili", "163"]
+    music_plugin.config.bilibili.output_mode = "video"
+    video = SongInfo("av1", "一段没有歌手信息的视频", "", "", "bilibili")
+    song = SongInfo("2", "晴天", "周杰伦", "", "163")
+    music_plugin._api.search.side_effect = [[video], [song]]
+    music_plugin._send_song.side_effect = [BilibiliAccessError("该视频不可播放"), True]
+    result = await music_plugin.handle_search_music(
+        query="晴天", music_platform="B站" if explicit else "", stream_id="stream",
+    )
+    if explicit:
+        assert "该视频不可播放" in result["content"]
+        music_plugin._api.search.assert_awaited_once_with("晴天", "bilibili", limit=5)
+        music_plugin._send_song.assert_awaited_once_with(video, "stream", silent=True)
+    else:
+        assert "已发送网易云音乐" in result["content"]
+        assert music_plugin._api.search.await_args_list == [
+            call("晴天", "bilibili", limit=5), call("晴天", "163", limit=5),
+        ]
+        assert music_plugin._send_song.await_args_list == [
+            call(video, "stream", silent=True), call(song, "stream", silent=True),
+        ]
+    music_plugin.ctx.send.text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_guest_only_kugou_reports_required_login_without_sending_a_link(music_plugin: MusicPlugin) -> None:
+    music_plugin.config.music.platform_priority = ["kugou"]
+    music_plugin.config.music.play_mode = "voice"
+    sent, reason, _ = await music_plugin.handle_music_command(stream_id="stream", text="/点歌 晴天")
+    assert not sent and "KuGoo" in reason
+    music_plugin._api.search.assert_not_awaited()
+    music_plugin._send_song.assert_not_awaited()
+    music_plugin.ctx.send.text.assert_awaited_once_with(reason, "stream")
 
 
 @pytest.mark.asyncio

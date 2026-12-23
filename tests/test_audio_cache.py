@@ -347,6 +347,23 @@ async def test_cleanup_removes_expired_and_keeps_active_file(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_initializing_shared_directory_leaves_unrelated_files_untouched(tmp_path: Path) -> None:
+    old_time = time.time() - 7200
+    unrelated = {"favorite.mp3", "other.mp3.part", "download.part"}
+    for name in unrelated | {"qq_expired.mp3", "163_expired.mp3.part"}:
+        path = tmp_path / name
+        path.write_bytes(_MP3_DATA)
+        os.utime(path, (old_time, old_time))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as client:
+        cache = MusicAudioCache(
+            str(tmp_path), "/shared", max_size_bytes=1, expire_seconds=60,
+            max_file_size_bytes=1, download_timeout_seconds=10, client=client,
+        )
+        await cache.initialize()
+    assert {item.name for item in tmp_path.iterdir()} == unrelated
+
+
+@pytest.mark.asyncio
 async def test_size_limit_evicts_least_recently_used_file(tmp_path: Path) -> None:
     transport = httpx.MockTransport(
         lambda request: httpx.Response(200, content=_MP3_DATA, request=request)

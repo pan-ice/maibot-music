@@ -37,12 +37,18 @@ def test_legacy_card_settings_migrate_without_plugin_signing() -> None:
     plugin = MusicPlugin()
     sections = plugin.get_webui_config_schema()["sections"]
     assert "card_sign" not in sections
-    assert set(sections["qq"]["fields"]) == {"uin", "qqmusic_key"}
+    qq_fields = sections["qq"]["fields"]
+    assert set(qq_fields) == {
+        "uin", "qqmusic_key", "auto_refresh", "refresh_key", "refresh_token", "openid", "unionid",
+        "access_token", "login_type", "expired_at",
+    }
+    assert all(qq_fields[name]["input_type"] == "password" for name in ("qqmusic_key", "refresh_key", "refresh_token"))
     play_mode = sections["music"]["fields"]["play_mode"]
     assert play_mode["choices"] == ["voice", "card"]
     assert play_mode["i18n"]["zh-CN"] == {"choice:voice": "语音", "choice:card": "卡片"}
 
     legacy_config = plugin.build_default_config()
+    default_qq = legacy_config["qq"].copy()
     legacy_config["plugin"]["config_version"] = "1.23.0"
     legacy_config["music"]["play_mode"] = "link_card"
     legacy_config["card_sign"] = {"url": "https://signer.test/cards", "token": "old-token", "sign_link_cards": True}
@@ -54,7 +60,7 @@ def test_legacy_card_settings_migrate_without_plugin_signing() -> None:
     assert changed
     assert migrated["music"]["play_mode"] == "card"
     assert "card_sign" not in migrated
-    assert migrated["qq"] == {"uin": "10001", "qqmusic_key": "offline-cookie"}
+    assert migrated["qq"] == {**default_qq, "uin": "10001", "qqmusic_key": "offline-cookie"}
     assert migrated["bilibili"]["output_mode"] == "video"
 
 

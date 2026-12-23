@@ -4,26 +4,43 @@ from __future__ import annotations
 
 from base64 import b64encode
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import partial
-from typing import Any, AsyncIterator, Dict, FrozenSet, List, Literal, Mapping, Tuple
+from pathlib import Path
+from ssl import SSLContext
+from typing import Any, AsyncIterator, Dict, FrozenSet, List, Literal, Mapping, Tuple, get_args
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
+from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
-from pydantic import ConfigDict, field_validator, model_validator
+from pydantic import ConfigDict, field_validator
 
 import asyncio
+import httpx
 import json
 import re
 import sqlite3
 import time
 
 from .artist_matching import ArtistMatch, match_artist, match_credits
-from .audio_cache import AudioCacheError, MusicAudioCache
+from .audio_cache import AudioCacheError, MusicAudioCache, _run_disk_io
+from .console_audio import ConsoleAudio
+from .console_config import ConsoleConfigError, save_settings, settings_fields
+from .console_credentials import save_credentials
+from .console_playlists import (
+    add_to_playlist, clear_session_playlist, create_collection, delete_collection, get_console_song,
+    list_collection_tracks, list_collections, list_destinations, list_playlists, list_tracks,
+    remove_collection_track, remove_session_track,
+)
+from .credential_fields import BILIBILI_LOGIN_HINT, CREDENTIAL_FIELDS
+from .credential_refresh import CredentialStore
 from .error_log import PluginErrorLog
 from .kugou_playback import KUGOU_COOKIE_NAMES, split_legacy_kugou_cookie
-from .music_api import MusicSearchClient
+from .music_api import MusicSearchClient, resolve_audio_source
+from .music_console import SearchResults, console_operation, platform_summary, validate_page, validate_playlist_number
 from .music_models import AlbumOwnership, BilibiliAccessError, MusicAPIResponseError, MusicPlatformUnavailable, MusicPlaybackError, SongInfo, normalized_song_text
 from .platforms import M4A_PLATFORMS, PLATFORM_COMMAND_PATTERN, PLATFORM_NAMES, PUBLIC_PLATFORMS, normalize_platform
 from .playlist import PLAYLIST_COMMAND_PATTERN, PLAYLIST_EXPORT_FILENAME, PlaylistFeature, parse_playlist_command
@@ -32,9 +49,49 @@ from .public_sources import normalize_bilibili_sessdata
 from .song_ranking import ALBUM_SORT_STRATEGIES, SongSortStrategy, song_strategy_rank
 from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page
 
+MusicPlatform = Literal["163", "qq", "kugou", "bilibili"]
 _DEFAULT_SEARCH_LIMIT = 5
-_AUTO_PARSE_BUDGET_SECONDS = 120
+# 适配器的入站调用最多等待 30 秒，给取消清理和宿主后续处理留出时间。
+_AUTO_PARSE_BUDGET_SECONDS = 20
+# 每次 Hook 单独记录适配器回执，登记歌单和释放缓存的耗时不能推翻发送结果。
+_AUTO_PARSE_CONFIRMED: ContextVar[bool | None] = ContextVar("music_auto_parse_confirmed", default=None)
 _GROUP_ROLE_TIMEOUT_SECONDS = 8
+_AUTO_REFRESH_LABEL = "自动续期 Cookie（测试项）"
+_PASSWORD_INPUT = {"input_type": "password", "x-widget": "password"}
+_LOGIN_GROUP = "点歌凭证"
+_REFRESH_GROUP = "自动续期（可选）"
+_QQ_EXTRA_GROUP = "高级续期参数（按登录方式选填）"
+_CONSOLE_PREVIEW_SECONDS = 8  # WebUI 查询在宿主侧有 10 秒调用上限。
+_CONFIG_PATH = Path(__file__).resolve().with_name("config.toml")
+_CONFIG_APPLY_WAIT_SECONDS = 3
+
+
+def _music_command_text(message: Mapping[str, Any], text: str) -> str:
+    """与宿主 get_command_text 一致，只剥离指向当前机器人且与展示正文相符的前导 @。"""
+    text = text.strip()
+    segments = message.get("raw_message")
+    account = message.get("account_id")
+    if not text.startswith("@") or not account or not isinstance(segments, list):
+        return text
+
+    offset = 0
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            break
+        kind, data = segment.get("type"), segment.get("data")
+        if kind == "text" and isinstance(data, str) and not data.strip():
+            continue
+        if kind != "at" or not isinstance(data, Mapping) or data.get("target_user_id") != account:
+            break
+        name = data.get("target_user_cardname") or data.get("target_user_nickname") or account
+        mention = f"@{name}"
+        end = offset + len(mention)
+        if not text.startswith(mention, offset) or (end < len(text) and not text[end].isspace()):
+            break
+        offset = end
+        while offset < len(text) and text[offset].isspace():
+            offset += 1
+    return text[offset:]
 
 
 # ===== 配置模型 =====
@@ -48,7 +105,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.25.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.27.0", description="配置版本", json_schema_extra={"label": "配置版本"})
 
 
 class ArtistAliasConfig(PluginConfigBase):
@@ -83,13 +140,13 @@ class MusicConfig(PluginConfigBase):
     __ui_icon__ = "music"
     __ui_order__ = 1
 
-    platform_priority: List[Literal["163", "qq", "kugou", "bilibili"]] = Field(
+    platform_priority: List[MusicPlatform] = Field(
         default_factory=list,
         description="未指定平台时只按此顺序搜索和换源；留空则不搜索",
         json_schema_extra={
             "label": "点歌平台优先级",
-            "hint": "保存平台登录凭证后重新打开本页，再添加平台并拖动排序。未加入的平台不会自动搜索。",
-            "placeholder": "选择已填写 Cookie 的平台",
+            "hint": "未填写 Cookie 也可添加和排序。自动点歌时，无法搜索或播放会按顺序尝试后续平台。",
+            "placeholder": "选择点歌平台",
             "i18n": {
                 "zh-CN": {
                     "choice:163": "网易云音乐",
@@ -229,6 +286,13 @@ class MusicConfig(PluginConfigBase):
         json_schema_extra={"label": "媒体下载超时（秒）"},
     )
 
+    @field_validator("platform_priority")
+    @classmethod
+    def validate_platform_priority(cls, priority: List[MusicPlatform]) -> List[MusicPlatform]:
+        if len(priority) != len(set(priority)):
+            raise ValueError("点歌平台优先级中不能重复添加同一平台")
+        return priority
+
     @field_validator("play_mode", mode="before")
     @classmethod
     def migrate_play_mode(cls, value: Any) -> Any:
@@ -244,24 +308,41 @@ class MusicConfig(PluginConfigBase):
 class NeteaseConfig(PluginConfigBase):
     """网易云音乐配置。"""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     __ui_label__ = "网易云音乐"
     __ui_icon__ = "cloud"
     __ui_order__ = 2
 
     MUSIC_U: str = Field(
-        default="",
+        default="", repr=False,
         description="MUSIC_U — 登录凭证，用于获取高音质",
-        json_schema_extra={"label": "登录凭证（MUSIC_U）", "hint": "填写网易云音乐 Cookie 中的 MUSIC_U。"},
+        json_schema_extra={
+            **_PASSWORD_INPUT, "group": _LOGIN_GROUP, "label": "登录凭证（MUSIC_U）",
+            "hint": "填写网易云音乐 Cookie 中的 MUSIC_U。",
+        },
     )
     csrf_token: str = Field(
-        default="",
+        default="", repr=False,
         description="__csrf — CSRF 令牌，与 MUSIC_U 配对",
-        json_schema_extra={"label": "请求校验令牌（__csrf）", "hint": "使用与 MUSIC_U 同一份 Cookie 中的值。"},
+        json_schema_extra={
+            **_PASSWORD_INPUT, "group": _LOGIN_GROUP, "label": "请求校验令牌（__csrf，选填）",
+            "hint": "取自与 MUSIC_U 相同的 Cookie，用于校验播放和续期请求。",
+        },
+    )
+    auto_refresh: bool = Field(
+        default=True, description="使用已填写的网易云 Cookie 尝试自动续期",
+        json_schema_extra={
+            "group": _REFRESH_GROUP, "label": _AUTO_REFRESH_LABEL,
+            "hint": "填写 MUSIC_U 即可尝试续期，无需额外的刷新令牌。换发成功后不会回写本页。",
+        },
     )
 
 
 class QQMusicConfig(PluginConfigBase):
     """QQ音乐配置。"""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     __ui_label__ = "QQ 音乐"
     __ui_icon__ = "headphones"
@@ -270,12 +351,50 @@ class QQMusicConfig(PluginConfigBase):
     uin: str = Field(
         default="",
         description="uin — QQ音乐登录账号，搜索必需",
-        json_schema_extra={"label": "登录账号（uin）"},
+        json_schema_extra={"group": _LOGIN_GROUP, "label": "登录账号（uin）", "hint": "普通点歌只需 uin 和 qqmusic_key。"},
     )
     qqmusic_key: str = Field(
-        default="",
+        default="", repr=False,
         description="qqmusic_key — QQ音乐登录凭证，搜索必需，账号权益影响可播放范围",
-        json_schema_extra={"label": "登录凭证（qqmusic_key）", "hint": "QQ 音乐搜索需要同时填写登录账号和凭证。"},
+        json_schema_extra={
+            **_PASSWORD_INPUT, "group": _LOGIN_GROUP, "label": "登录凭证（qqmusic_key）",
+            "hint": "填写 Cookie 中的 qqmusic_key，或同一次登录响应中的 musickey。",
+        },
+    )
+    auto_refresh: bool = Field(
+        default=True, description="使用同一次 QQ 音乐登录的刷新凭证尝试续期",
+        json_schema_extra={
+            "group": _REFRESH_GROUP, "label": _AUTO_REFRESH_LABEL,
+            "hint": "需填写同一次登录响应中的 refresh_key 和 refresh_token。不填仍可点歌。",
+        },
+    )
+    refresh_key: str = Field(
+        default="", repr=False, description="同一次登录响应中的 refresh_key",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _REFRESH_GROUP, "label": "刷新密钥（refresh_key）"},
+    )
+    refresh_token: str = Field(
+        default="", repr=False, description="同一次登录响应中的 refresh_token",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _REFRESH_GROUP, "label": "刷新令牌（refresh_token）"},
+    )
+    openid: str = Field(
+        default="", repr=False, description="登录响应给出的 openid，存在时填写",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _QQ_EXTRA_GROUP, "label": "登录身份（openid）"},
+    )
+    unionid: str = Field(
+        default="", repr=False, description="登录响应给出的 unionid，存在时填写",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _QQ_EXTRA_GROUP, "label": "登录身份（unionid）"},
+    )
+    access_token: str = Field(
+        default="", repr=False, description="登录响应给出的 access_token，存在时填写",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _QQ_EXTRA_GROUP, "label": "访问令牌（access_token）"},
+    )
+    login_type: int = Field(
+        default=0, ge=0, le=255, description="登录响应给出的 loginType，0 表示按密钥类型推断",
+        json_schema_extra={"group": _QQ_EXTRA_GROUP, "label": "登录类型（loginType）", "hint": "保留 0 时自动判断。"},
+    )
+    expired_at: int = Field(
+        default=0, ge=0, description="登录响应给出的 expired_at，留空时为 0",
+        json_schema_extra={"group": _QQ_EXTRA_GROUP, "label": "登录到期值（expired_at）", "hint": "未提供时保留 0。"},
     )
 
 
@@ -289,25 +408,29 @@ class KugouConfig(PluginConfigBase):
     __ui_order__ = 4
 
     KuGoo: str = Field(
-        default="", repr=False, description="酷狗网页登录凭证；填写后可将酷狗加入点歌优先级，凭证仅发送给播放接口。",
+        default="", repr=False, description="酷狗网页登录凭证，仅发至酷狗的播放或自动登录接口。",
         json_schema_extra={
-            "label": "登录凭证（KuGoo）", "input_type": "password",
+            **_PASSWORD_INPUT, "label": "登录凭证（KuGoo）",
             "hint": "在已登录的酷狗单曲页按 F12 → 应用 → Cookie，复制 KuGoo 的完整原值，不带 KuGoo=，不要解码。",
         },
     )
     kg_mid: str = Field(
         default="", repr=False, description="酷狗网页设备标识 kg_mid。",
         json_schema_extra={
-            "label": "设备标识（kg_mid，可选）", "input_type": "password",
+            **_PASSWORD_INPUT, "label": "设备标识（kg_mid，可选）",
             "hint": "只填同一浏览器中 kg_mid 的值，没有就留空。",
         },
     )
     kg_dfid: str = Field(
         default="", repr=False, description="酷狗网页设备标识 kg_dfid。",
         json_schema_extra={
-            "label": "设备标识（kg_dfid，可选）", "input_type": "password",
+            **_PASSWORD_INPUT, "label": "设备标识（kg_dfid，可选）",
             "hint": "只填同一浏览器中 kg_dfid 的值，没有就留空。",
         },
+    )
+    auto_refresh: bool = Field(
+        default=True, description="使用现有 KuGoo 尝试酷狗官网自动登录",
+        json_schema_extra={"label": _AUTO_REFRESH_LABEL, "hint": "仅在酷狗实际换发有效 KuGoo 时才替换旧值。"},
     )
 
     @field_validator(*KUGOU_COOKIE_NAMES)
@@ -335,7 +458,7 @@ class NapCatConfig(PluginConfigBase):
     http_token: str = Field(
         default="",
         description="OneBot HTTP API 访问令牌（未启用鉴权可留空）",
-        json_schema_extra={"label": "接口访问令牌", "hint": "未启用鉴权可留空。"},
+        json_schema_extra={**_PASSWORD_INPUT, "label": "接口访问令牌", "hint": "未启用鉴权可留空。"},
     )
 
 
@@ -351,9 +474,27 @@ class BilibiliConfig(PluginConfigBase):
     sessdata: str = Field(
         default="", repr=False, description="B 站登录 Cookie 中的 SESSDATA",
         json_schema_extra={
-            "label": "登录凭证（SESSDATA）", "input_type": "password",
-            "hint": "仅填写 SESSDATA 的值。充电专属要求账号已有观看权；留空仍可处理公开投稿。",
+            **_PASSWORD_INPUT, "label": "登录凭证（SESSDATA，选填）",
+            "hint": BILIBILI_LOGIN_HINT + "如需播放，请从有观看权限的账号复制 SESSDATA 值。",
         },
+    )
+    auto_refresh: bool = Field(
+        default=True, description="按 B 站网页登录会话的状态尝试续期",
+        json_schema_extra={
+            "group": _REFRESH_GROUP, "label": _AUTO_REFRESH_LABEL, "hint": "还需同一次登录的 bili_jct 和 ac_time_value。",
+        },
+    )
+    bili_jct: str = Field(
+        default="", repr=False, description="同一会话 Cookie 中的 bili_jct",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _REFRESH_GROUP, "label": "请求校验令牌（bili_jct）"},
+    )
+    ac_time_value: str = Field(
+        default="", repr=False, description="B 站网页本地存储中的 ac_time_value（不是 Cookie）",
+        json_schema_extra={**_PASSWORD_INPUT, "group": _REFRESH_GROUP, "label": "刷新令牌（ac_time_value）"},
+    )
+    dedeuserid: str = Field(
+        default="", repr=False, description="同一会话 Cookie 中的 DedeUserID，用于核验账号",
+        json_schema_extra={"group": _REFRESH_GROUP, "label": "账号 ID（DedeUserID，可选）"},
     )
     output_mode: Literal["inherit", "voice", "video"] = Field(
         default="inherit",
@@ -373,19 +514,6 @@ class BilibiliConfig(PluginConfigBase):
         return normalize_bilibili_sessdata(value)
 
 
-def _cookie_platforms(music_u: str, uin: str, qqmusic_key: str, kugou_login: str, sessdata: str) -> List[str]:
-    platforms = []
-    if music_u.strip():
-        platforms.append("163")
-    if uin.strip() and qqmusic_key.strip():
-        platforms.append("qq")
-    if kugou_login:
-        platforms.append("kugou")
-    if sessdata:
-        platforms.append("bilibili")
-    return platforms
-
-
 class MusicPluginConfig(PluginConfigBase):
     """音乐插件配置。"""
 
@@ -398,22 +526,6 @@ class MusicPluginConfig(PluginConfigBase):
     kugou: KugouConfig = Field(default_factory=KugouConfig)
     bilibili: BilibiliConfig = Field(default_factory=BilibiliConfig)
     napcat: NapCatConfig = Field(default_factory=NapCatConfig)
-
-    @model_validator(mode="after")
-    def validate_platform_priority(self) -> MusicPluginConfig:
-        priority = self.music.platform_priority
-        if len(priority) != len(set(priority)):
-            raise ValueError("点歌平台优先级中不能重复添加同一平台")
-        available = _cookie_platforms(
-            self.netease.MUSIC_U, self.qq.uin, self.qq.qqmusic_key, self.kugou.KuGoo, self.bilibili.sessdata,
-        )
-        for platform in priority:
-            if platform not in available:
-                fields = {
-                    "163": "MUSIC_U", "qq": "uin 和 qqmusic_key", "kugou": "KuGoo", "bilibili": "SESSDATA",
-                }[platform]
-                raise ValueError(f"请填写{PLATFORM_NAMES[platform]}的 {fields}，或将该平台从点歌平台优先级中移除")
-        return self
 
 
 # ===== 待选状态 =====
@@ -450,6 +562,7 @@ class MusicPlugin(MaiBotPlugin):
     def __init__(self) -> None:
         super().__init__()
         self._api: MusicSearchClient | None = None
+        self._ssl_context: SSLContext | None = None
         self._audio_cache: MusicAudioCache | None = None
         self._error_log: PluginErrorLog | None = None
         self._cache_cleanup_task: asyncio.Task[None] | None = None
@@ -461,38 +574,231 @@ class MusicPlugin(MaiBotPlugin):
         # key: stream_id（等于消息的 session_id）, value: (本次搜索, 创建时间戳)
         self._pending_choices: Dict[str, Tuple[_SongSearch, float]] = {}
         self._choice_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self._webui_priority_choices: List[str] = []
+        self._config_save_lock = asyncio.Lock()
+        self._config_applied = asyncio.Event()
+        self._config_revision = uuid4().hex
+        self._console_results = SearchResults()
+        self._console_audio: ConsoleAudio | None = None
 
     def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> Tuple[Dict[str, Any], bool]:
-        """迁移旧版酷狗凭证和点歌优先级，并生成 WebUI 可选平台。"""
+        """拆分旧版酷狗凭证，保留用户设置的平台顺序。"""
         if config_data is not None and isinstance(legacy_kugou := config_data.get("kugou"), Mapping):
             if "cookie" in legacy_kugou:
                 cookie_fields = split_legacy_kugou_cookie(legacy_kugou["cookie"])
                 legacy_kugou = {**cookie_fields, **legacy_kugou}
                 config_data = {**config_data, "kugou": legacy_kugou}
-            login = legacy_kugou.get("KuGoo", "")
-            if (
-                {"cookie", "purchase_api_url", "userid", "token"} & legacy_kugou.keys()
-                and isinstance(login, str) and not login.strip(" ")
-                and isinstance(music_config := config_data.get("music"), Mapping)
-            ):
-                priority = music_config.get("platform_priority")
-                if isinstance(priority, list) and "kugou" in priority:
-                    remaining_priority = [platform for platform in priority if platform != "kugou"]
-                    config_data = {**config_data, "music": {**music_config, "platform_priority": remaining_priority}}
-        normalized, changed = super().normalize_plugin_config(config_data)
-        self._webui_priority_choices = _cookie_platforms(
-            normalized["netease"]["MUSIC_U"], normalized["qq"]["uin"], normalized["qq"]["qqmusic_key"],
-            normalized["kugou"]["KuGoo"], normalized["bilibili"]["sessdata"],
-        )
-        return normalized, changed
+        return super().normalize_plugin_config(config_data)
 
-    def get_webui_config_schema(self, **plugin_info: str) -> Dict[str, Any]:
-        schema = super().get_webui_config_schema(**plugin_info)
-        priority = schema["sections"]["music"]["fields"]["platform_priority"]
-        priority["choices"] = self._webui_priority_choices.copy()
-        priority["disabled"] = not self._webui_priority_choices
-        return schema
+    # ===== 音乐控制台 =====
+
+    @API("music_console_status", description="读取音乐平台配置与续期状态", public=False)
+    async def music_console_status(self) -> Dict[str, Any]:
+        return {**platform_summary(self.config, self._api), "revision": self._config_revision}
+
+    @API("music_console_settings", description="读取点歌、发送、歌手偏好、缓存和自动续期设置", public=False)
+    async def music_console_settings(self) -> Dict[str, Any]:
+        return {
+            "revision": self._config_revision, "fields": settings_fields(self.config),
+            "available_platforms": list(get_args(MusicPlatform)),
+        }
+
+    @API("music_console_save_settings", description="保存音乐插件基础配置或平台自动续期开关", public=False)
+    async def music_console_save_settings(self, fields: Dict[str, Any], revision: str) -> Dict[str, Any]:
+        return await self._save_console_config(fields, revision)
+
+    @API("music_console_save_credentials", description="保存单个音乐平台的登录或续期凭证", public=False)
+    async def music_console_save_credentials(
+        self, platform: str, mode: str, fields: Dict[str, str], revision: str,
+    ) -> Dict[str, Any]:
+        return await self._save_console_config(fields, revision, credentials=(platform, mode))
+
+    def _supplement_store(self, platform: str, mode: str) -> CredentialStore | None:
+        if mode != "supplement" or not isinstance(platform, str) or platform not in CREDENTIAL_FIELDS:
+            return None
+        spec = CREDENTIAL_FIELDS[platform]
+        account = self.config.model_dump(include={spec.section})[spec.section]
+        original = spec.session(account)
+        if not all(original[name].strip() for name in spec.required):
+            return None
+        if self._api is not None and account["auto_refresh"]:
+            store = self._api.credential_store(platform)
+            if store is not None:
+                return store
+        # 暂停自动续期时不启用客户端，也要保留重新启用时可恢复的会话。
+        return CredentialStore(self.ctx.paths.data_dir / f"{spec.section}-session.json", original, spec.required)
+
+    async def _save_console_config(
+        self, fields: Dict[str, Any], revision: str, *, credentials: Tuple[str, str] | None = None,
+    ) -> Dict[str, Any]:
+        """凭证与基础设置共用写入锁，由宿主监听并热更新，避免重复启动续期任务。"""
+        async with self._config_save_lock:
+            if revision != self._config_revision or self._stopping_audio_cache:
+                return {"saved": False, "applied": False, "message": "配置已变化或正在重载，请刷新并核对后再保存。"}
+            current = self.config
+            self._config_applied.clear()
+            try:
+                if credentials is None:
+                    updated = await _run_disk_io(save_settings, _CONFIG_PATH, fields, current)
+                else:
+                    platform, mode = credentials
+                    store = self._supplement_store(platform, mode)
+                    updated = await _run_disk_io(save_credentials, _CONFIG_PATH, platform, mode, fields, current, store)
+            except ConsoleConfigError as exc:
+                return {"saved": False, "applied": False, "message": str(exc)}
+
+            if updated == current.model_dump():
+                return {"saved": True, "applied": True, "revision": revision, "message": "填写内容与当前配置相同，无需更新。"}
+            subject = "基础配置" if credentials is None else "凭证"
+            if credentials is None and all(key.endswith("_auto_refresh") for key in fields):
+                subject = "自动续期设置"
+            try:
+                await asyncio.wait_for(self._config_applied.wait(), timeout=_CONFIG_APPLY_WAIT_SECONDS)
+            except TimeoutError:
+                return {
+                    "saved": True, "applied": False,
+                    "message": f"{subject}已保存，尚未确认热更新。请稍后刷新，若仍未生效请重载插件。",
+                }
+            if self.config.model_dump() != updated:
+                return {"saved": True, "applied": False, "message": "保存后配置又发生了变更，请刷新并核对当前配置。"}
+            message = f"{subject}已保存并加载。"
+            if credentials is not None:
+                message += "登录是否有效仍需通过平台验证。"
+            return {"saved": True, "applied": True, "revision": self._config_revision, "message": message}
+
+    def _console_store(self) -> PlaylistStore:
+        if self._playlist is None:
+            raise PlaylistError("歌单尚未初始化。")
+        return self._playlist.store
+
+    @API("music_console_playlists", description="浏览独立歌单、会话歌单或可添加的会话", public=False)
+    async def music_console_playlists(
+        self, query: str = "", page: int = 1, kind: str = "session",
+    ) -> Dict[str, Any]:
+        validate_page(query, page)
+        store = self._console_store()
+        if kind == "collection":
+            return await list_collections(store, query.strip(), page)
+        if kind == "destinations":
+            return await list_destinations(self.ctx, store, query.strip(), page)
+        if kind != "session":
+            raise PlaylistError("未知的歌单类别。")
+        return await list_playlists(self.ctx, store, query.strip(), page)
+
+    @API("music_console_tracks", description="分页浏览当前歌单的曲目", public=False)
+    async def music_console_tracks(
+        self, playlist_id: int, query: str = "", page: int = 1, kind: str = "session",
+    ) -> Dict[str, Any]:
+        validate_page(query, page)
+        validate_playlist_number(playlist_id)
+        store = self._console_store()
+        if kind == "collection":
+            return await list_collection_tracks(store, playlist_id, query.strip(), page)
+        if kind != "session":
+            raise PlaylistError("未知的歌单类别。")
+        return await list_tracks(self.ctx, store, playlist_id, query.strip(), page)
+
+    @API("music_console_create_playlist", description="新建独立歌单", public=False)
+    @console_operation
+    async def music_console_create_playlist(self, name: str) -> Dict[str, Any]:
+        return await create_collection(self._console_store(), name)
+
+    @API("music_console_add_track", description="把搜索结果加入指定歌单", public=False)
+    @console_operation
+    async def music_console_add_track(
+        self, ref: str, target: str = "", collection_id: int = 0, playlist_id: int = 0,
+    ) -> Dict[str, Any]:
+        song = self._console_results.resolve(ref)
+        return await add_to_playlist(
+            self.ctx, self._console_store(), song, target=target, collection_id=collection_id, playlist_id=playlist_id,
+        )
+
+    @API("music_console_remove_track", description="从指定歌单移除一首曲目", public=False)
+    @console_operation
+    async def music_console_remove_track(self, kind: str, playlist_id: int, number: int) -> Dict[str, Any]:
+        store = self._console_store()
+        if kind == "collection":
+            await remove_collection_track(store, playlist_id, number)
+        elif kind == "session":
+            await remove_session_track(self.ctx, store, playlist_id, number)
+        else:
+            raise PlaylistError("未知的歌单类别。")
+        return {}
+
+    @API("music_console_delete_collection", description="删除独立歌单及其中全部曲目", public=False)
+    @console_operation
+    async def music_console_delete_collection(
+        self, playlist_id: int, expected_count: int, expected_last: int,
+    ) -> Dict[str, Any]:
+        await delete_collection(self._console_store(), playlist_id, expected_count, expected_last)
+        return {}
+
+    @API("music_console_clear_session", description="清空会话歌单，保留原会话和编号进度", public=False)
+    @console_operation
+    async def music_console_clear_session(
+        self, playlist_id: int, expected_count: int, expected_last: int,
+    ) -> Dict[str, Any]:
+        await clear_session_playlist(self.ctx, self._console_store(), playlist_id, expected_count, expected_last)
+        return {}
+
+    @API("music_console_listen", description="准备搜索结果或歌单曲目的浏览器音频", public=False)
+    @console_operation
+    async def music_console_listen(
+        self, ref: str = "", kind: str = "", playlist_id: int = 0, number: int = 0,
+    ) -> Dict[str, Any]:
+        if ref and not (kind or playlist_id or number):
+            song = self._console_results.resolve(ref)
+        elif not ref and kind in ("session", "collection"):
+            song = await get_console_song(self.ctx, self._console_store(), kind, playlist_id, number)
+        else:
+            raise PlaylistError("请从搜索结果或歌单选择一首歌。")
+        if self._media_lifecycle_lock.locked() or self._playlist is None:
+            return {"error": "插件正在重载或尚未就绪，请稍后再试。"}
+        async with self._media_lifecycle_lock:
+            if self._console_audio is None:
+                self._console_audio = ConsoleAudio(self.ctx.paths.runtime_dir, self.config.music)
+            return await self._console_audio.start(self._get_api(), song)
+
+    @API("music_console_audio", description="分段读取当前播放的音频", public=False)
+    async def music_console_audio(self, ticket: str, offset: int) -> Dict[str, Any]:
+        if self._console_audio is None:
+            return {"error": "播放已结束，请重新播放。"}
+        return await self._console_audio.read(ticket, offset)
+
+    @API("music_console_stop", description="取消准备并释放音频", public=False)
+    async def music_console_stop(self, ticket: str) -> Dict[str, Any]:
+        if self._console_audio is not None:
+            await self._console_audio.stop(ticket)
+        return {}
+
+    @API("music_console_preview", description="预览搜歌候选和预计发送方式，不发送消息", public=False)
+    async def music_console_preview(self, query: str, platform: str = "auto") -> Dict[str, Any]:
+        if not isinstance(query, str) or len(query) > 100 or not query.strip():
+            return {"items": [], "error": "请输入 1 到 100 个字符的歌名或歌手。"}
+        if not isinstance(platform, str) or (platform != "auto" and platform not in PLATFORM_NAMES):
+            return {"items": [], "error": "不支持该音乐平台。"}
+        if extract_urls(query):
+            return {"items": [], "error": "搜歌预览只接受关键词，请输入歌名或歌手。"}
+        platforms = self._search_platforms(None if platform == "auto" else platform)
+        limit = min(self.config.music.search_limit, 20)
+        if limit < 1:
+            return {"items": [], "error": "请先在插件配置中将搜索结果数量设为正数。"}
+        try:
+            async with asyncio.timeout(_CONSOLE_PREVIEW_SECONDS):
+                batch = await self._first_results(query.strip(), platforms, limit=limit, automatic=platform == "auto")
+        except TimeoutError:
+            return {"items": [], "error": "搜索超时，请指定单个平台或稍后重试。"}
+        # 不进入选歌、换源及发送流程，也不将音频地址、封面或内部媒体标识返回给浏览器。
+        return {
+            "items": [
+                {
+                    "title": song.name.strip() or song.song_id, "artists": song.artists,
+                    "album": song.album, "platform": song.platform, "mode": self._send_mode(song),
+                    "ref": self._console_results.remember(song),
+                }
+                for song in batch.songs[:limit]
+            ],
+            "error": batch.reason,
+        }
 
     def _clean_expired_pending(self) -> None:
         """清理已过期的待选状态。"""
@@ -520,12 +826,13 @@ class MusicPlugin(MaiBotPlugin):
                 qq_cookie["qqmusic_key"] = self.config.qq.qqmusic_key
 
             self._api = MusicSearchClient(
+                verify=self._ssl_context or True,
                 netease_cookie=netease_cookie,
                 qq_cookie=qq_cookie,
                 napcat_url=self.config.napcat.http_url,
                 napcat_token=self.config.napcat.http_token,
                 bilibili_sessdata=self.config.bilibili.sessdata,
-                kugou_cookies=self.config.kugou.model_dump(),
+                kugou_cookies=self.config.kugou.model_dump(include=set(KUGOU_COOKIE_NAMES)),
             )
         return self._api
 
@@ -533,6 +840,26 @@ class MusicPlugin(MaiBotPlugin):
         api, self._api = self._api, None
         if api is not None:
             await api.close()
+
+    async def _start_login_refresh(self) -> None:
+        sections = self.config.model_dump(include={spec.section for spec in CREDENTIAL_FIELDS.values()})
+        for platform, spec in CREDENTIAL_FIELDS.items():
+            account = sections[spec.section]
+            values = spec.session(account)
+            if not account["auto_refresh"] or not all(values[name].strip() for name in spec.login_cookies):
+                continue
+            if not all(values[name] for name in spec.renewal):
+                if any(values[name] for name in spec.renewal):
+                    self.ctx.logger.warning(
+                        "%s续期需要同一次登录的 %s，当前仅使用手填 Cookie。",
+                        PLATFORM_NAMES[platform], " 和 ".join(spec.renewal),
+                    )
+                continue
+            path = self.ctx.paths.data_dir / f"{spec.section}-session.json"
+            if platform == "163":
+                await self._get_api().start_netease_refresh(path)
+            else:
+                await self._get_api().start_platform_refresh(platform, path, values)
 
     @asynccontextmanager
     async def _media_cache_transition(self, *, stopping: bool = False) -> AsyncIterator[None]:
@@ -556,14 +883,24 @@ class MusicPlugin(MaiBotPlugin):
                     self._stopping_audio_cache = False
                     self._media_send_condition.notify_all()
 
-    async def _start_audio_cache(self, *, reload: bool = False) -> None:
+    async def _start_media_services(self, *, reload: bool = False) -> None:
         async with self._media_cache_transition():
             if reload:
-                await self._dispose_audio_cache()
-                await self._close_http_clients()
-            await self._initialize_audio_cache()
+                await self._dispose_media_services()
+            try:
+                # 默认 CA 证书需从磁盘读取。搜索、取源和适配器客户端在热重载后也复用同一份证书。
+                if self._ssl_context is None:
+                    self._ssl_context = await asyncio.to_thread(httpx.create_ssl_context, trust_env=False)
+                await self._start_audio_cache()
+                await self._start_login_refresh()
+            except BaseException:
+                try:
+                    await self._dispose_media_services()
+                except Exception:
+                    self.ctx.logger.exception("音乐插件启动失败后清理媒体资源出错")
+                raise
 
-    async def _initialize_audio_cache(self) -> None:
+    async def _start_audio_cache(self) -> None:
         """按当前配置初始化语音和视频的共享缓存。"""
         music = self.config.music
         needs_cache = self.config.bilibili.output_mode != "inherit" or (
@@ -572,7 +909,8 @@ class MusicPlugin(MaiBotPlugin):
         if not needs_cache:
             return
 
-        audio_cache = MusicAudioCache(
+        audio_cache = await asyncio.to_thread(
+            MusicAudioCache,
             music.cache_storage_dir,
             music.cache_napcat_dir,
             max_size_bytes=music.cache_max_size_mb * 1024 * 1024,
@@ -592,14 +930,20 @@ class MusicPlugin(MaiBotPlugin):
             name="maibot-music-cache-cleanup",
         )
 
-    async def _stop_audio_cache(self, *, close_clients: bool = False) -> None:
-        """等待媒体发送结束后停止缓存任务和下载客户端。"""
-        async with self._media_cache_transition(stopping=True):
-            await self._dispose_audio_cache()
-            if close_clients:
+    async def _dispose_media_services(self) -> None:
+        """在媒体发送暂停期间关闭缓存、续期任务和客户端。"""
+        self._console_results = SearchResults()
+        audio, self._console_audio = self._console_audio, None
+        try:
+            if audio is not None:
+                await audio.close()
+        finally:
+            try:
+                await self._stop_audio_cache()
+            finally:
                 await self._close_http_clients()
 
-    async def _dispose_audio_cache(self) -> None:
+    async def _stop_audio_cache(self) -> None:
         if self._cache_cleanup_task is not None:
             self._cache_cleanup_task.cancel()
             outcome, = await asyncio.gather(self._cache_cleanup_task, return_exceptions=True)
@@ -644,6 +988,10 @@ class MusicPlugin(MaiBotPlugin):
     def _search_platforms(self, explicit_platform: str | None) -> List[str]:
         return [explicit_platform] if explicit_platform else list(self.config.music.platform_priority)
 
+    def _requires_kugou_login(self, platform: str) -> bool:
+        # 酷狗允许匿名搜索，但可播卡和语音都需要登录。自动点歌不能把原站链接当成播放成功。
+        return platform == "kugou" and not self.config.kugou.KuGoo
+
     def _format_results(self, results: list[SongInfo]) -> str:
         """将搜索结果格式化为供用户选择的文本。
 
@@ -660,10 +1008,13 @@ class MusicPlugin(MaiBotPlugin):
         return "\n".join(lines)
 
     async def _remember_song_delivery(self, result: bool | Mapping[str, Any], song: SongInfo, stream_id: str) -> bool:
-        if not isinstance(result, Mapping):
-            return bool(result)
-        sent = result.get("sent", result.get("success")) is True
-        message_id = result.get("message_id")
+        if isinstance(result, Mapping):
+            sent = result.get("sent", result.get("success")) is True
+            message_id = result.get("message_id")
+        else:
+            sent, message_id = bool(result), None
+        if sent and _AUTO_PARSE_CONFIRMED.get() is False:
+            _AUTO_PARSE_CONFIRMED.set(True)
         if sent and self._playlist is not None and isinstance(message_id, (str, int)) and str(message_id).strip():
             try:
                 await asyncio.to_thread(self._playlist.store.remember, stream_id, str(message_id).strip(), song)
@@ -713,33 +1064,9 @@ class MusicPlugin(MaiBotPlugin):
             if song.platform in M4A_PLATFORMS and voice_source != "local":
                 raise MusicPlaybackError(f"{PLATFORM_NAMES[song.platform]}语音需要使用本地缓存（voice_source=local）")
 
-            api = self._get_api()
-
-            # QQ 音乐专辑曲目的 songmid 和 strMediaMid 通常不同，
-            # 如果 media_id 为空则通过详情接口补查，避免构造错误的播放 filename
-            media_id = song.media_id
-            if song.platform == "qq" and not media_id:
-                detail = await api.get_qq_song_detail(song.song_id)
-                if detail:
-                    media_id = detail.media_id
-
-            cache_id = song.song_id
-            backup_urls: List[str] = []
-            if song.platform == "bilibili":
-                audio_urls = await api.get_bilibili_audio_urls(song.song_id)
-                if not audio_urls:
-                    raise MusicPlaybackError("B 站未提供所选分 P 可用的完整 M4A 音轨。")
-                audio_url, *backup_urls = audio_urls
-            elif song.platform == "kugou":
-                source = await api.get_kugou_audio(song.song_id)
-                cache_id, audio_url = source.song_id, source.url
-            else:
-                audio_url = await api.get_song_url(
-                    song.song_id,
-                    song.platform,
-                    media_id,
-                    mp3_only=voice_source == "local" and song.platform not in PUBLIC_PLATFORMS,
-                )
+            cache_id, audio_url, backup_urls = await resolve_audio_source(
+                self._get_api(), song, mp3_only=voice_source == "local" and song.platform not in PUBLIC_PLATFORMS,
+            )
             if not audio_url:
                 self.ctx.logger.info("未获取到音频URL: %s %s", song.platform, song.song_id)
                 if not silent:
@@ -823,7 +1150,7 @@ class MusicPlugin(MaiBotPlugin):
         mode = self.config.music.play_mode
         if mode == "card" and song.platform == "bilibili":
             return "original_page"
-        if mode == "voice" and song.platform == "kugou" and not self.config.kugou.KuGoo:
+        if mode == "voice" and self._requires_kugou_login(song.platform):
             return "original_page"
         return mode
 
@@ -875,12 +1202,12 @@ class MusicPlugin(MaiBotPlugin):
     # ===== 生命周期 =====
 
     async def on_load(self) -> None:
-        """插件加载，初始化本地音乐缓存。"""
+        """插件加载，初始化本地音乐缓存和各平台登录续期。"""
         self._error_log = PluginErrorLog(self.ctx.paths.data_dir / "log")
         try:
             playlist = PlaylistStore(self.ctx.paths.data_dir / "playlists.sqlite3")
             await asyncio.to_thread(playlist.initialize)
-            await self._start_audio_cache()
+            await self._start_media_services()
         except BaseException:
             self._error_log.close()
             self._error_log = None
@@ -894,7 +1221,8 @@ class MusicPlugin(MaiBotPlugin):
     async def on_unload(self) -> None:
         """插件卸载，关闭 HTTP 客户端和缓存任务。"""
         try:
-            await self._stop_audio_cache(close_clients=True)
+            async with self._media_cache_transition(stopping=True):
+                await self._dispose_media_services()
             self._pending_choices.clear()
         finally:
             self._playlist = None
@@ -909,7 +1237,9 @@ class MusicPlugin(MaiBotPlugin):
         if scope != "self":
             return
 
-        await self._start_audio_cache(reload=True)
+        self._config_revision = uuid4().hex
+        await self._start_media_services(reload=True)
+        self._config_applied.set()
         self.ctx.logger.info("音乐插件配置已更新，API 客户端和音乐缓存已重置")
 
     # ===== 搜索核心逻辑 =====
@@ -930,7 +1260,7 @@ class MusicPlugin(MaiBotPlugin):
         return resolved if resolved and resolved[0] == source else None
 
     async def _search_platform(
-        self, query: str, platform: str, limit: int,
+        self, query: str, platform: str, limit: int, *, automatic: bool = False,
     ) -> _SearchBatch:
         """搜索并排列候选，同等匹配保持平台原顺序。"""
         music = self.config.music
@@ -940,7 +1270,7 @@ class MusicPlugin(MaiBotPlugin):
         try:
             api = self._get_api()
             results = await api.search(query, platform, limit=limit)
-            if results and platform == "bilibili" and self._send_mode(results[0]) in {"voice", "video"}:
+            if results and platform == "bilibili" and (automatic or self._send_mode(results[0]) in {"voice", "video"}):
                 bilibili_denied = await api.get_bilibili_denied_ids(results)
             elif results and strategy in ALBUM_SORT_STRATEGIES:
                 album_ownership = await api.get_album_ownership(platform, results)
@@ -996,14 +1326,17 @@ class MusicPlugin(MaiBotPlugin):
         return _SearchBatch(sorted(results, key=rank, reverse=True), album_ownership=album_ownership)
 
     async def _first_results(
-        self, query: str, platforms: List[str], *, limit: int,
+        self, query: str, platforms: List[str], *, limit: int, automatic: bool = False,
     ) -> _SearchBatch:
         if not platforms:
-            return _SearchBatch([], "未配置点歌平台优先级。请指定平台点歌，或先填写 Cookie 并将平台加入优先级。")
+            return _SearchBatch([], "未配置点歌平台优先级。请指定平台点歌，或在「基础配置」中添加点歌平台。")
 
         errors = []
         for platform in platforms:
-            batch = await self._search_platform(query, platform, limit)
+            if automatic and self._requires_kugou_login(platform):
+                batch = _SearchBatch([], "播放需要填写酷狗登录凭证 KuGoo。")
+            else:
+                batch = await self._search_platform(query, platform, limit, automatic=automatic)
             if batch.songs:
                 return batch
             if batch.reason:
@@ -1019,7 +1352,9 @@ class MusicPlugin(MaiBotPlugin):
         self, song: SongInfo, search: _SongSearch, platforms: List[str],
     ) -> AsyncIterator[SongInfo]:
         """先给出选中的音源；仅在调用方需要时查找同平台、跨平台的同一作品。"""
-        yield song
+        automatic = search.explicit_platform is None
+        if not automatic or not self._requires_kugou_login(song.platform):
+            yield song
         music = self.config.music
         aliases = _artist_alias_index(music.artist_aliases)
         work = song.work_key(aliases)
@@ -1045,9 +1380,12 @@ class MusicPlugin(MaiBotPlugin):
                 key = normalized_song_text(query)
                 if key not in searched:
                     searched.add(key)
-                    yield await self._search_platform(query, platform, limit)
+                    yield await self._search_platform(query, platform, limit, automatic=automatic)
 
-        for platform in dict.fromkeys([song.platform, *platforms]):
+        # 前面的平台已在首轮搜索中失败或没有可用结果，换源只向后查找。
+        for platform in platforms[platforms.index(song.platform):]:
+            if automatic and self._requires_kugou_login(platform):
+                continue
             seen = {song.song_id} if platform == song.platform else set()
             ownership: Dict[str, AlbumOwnership] = {}
             deferred: Dict[str, SongInfo] = {}
@@ -1200,34 +1538,43 @@ class MusicPlugin(MaiBotPlugin):
             return await reject("未识别到支持的单曲或 B 站视频链接，请提供单曲链接或歌曲名。")
 
         limit = self.config.music.search_limit
-        batch = await self._first_results(query, self._search_platforms(explicit_platform), limit=limit)
-        results = batch.songs
-        if not results:
-            return await reject(batch.reason)
-        search = _SongSearch(query, explicit_platform, results, limit, batch.album_ownership)
+        platforms = self._search_platforms(explicit_platform)
+        video_error = ""
+        while True:
+            batch = await self._first_results(query, platforms, limit=limit, automatic=explicit_platform is None)
+            results = batch.songs
+            if not results:
+                return await reject(video_error or batch.reason)
+            search = _SongSearch(query, explicit_platform, results, limit, batch.album_ownership)
 
-        # 只有一首或启用自动选首时，跳过选歌阶段
-        if len(results) == 1 or self.config.music.auto_select_first:
-            song = results[0]
-        elif self._should_select_with_llm(results):
-            song, reason = await self._select_song_with_llm(query, results)
-            if song is None:
-                return await reject(reason)
-        elif for_tool:
-            song = results[0]
-        else:
-            # 多首结果时列出选择
-            async with self._choice_lock(stream_id):
-                if not await self.ctx.send.text(self._format_results(results), stream_id):
-                    return False, "未能发送选歌列表，请重新点歌。"
-                self._clean_expired_pending()
-                self._pending_choices[stream_id] = (search, time.monotonic())
-            return True, f"找到{len(results)}首歌曲，已列出供用户选择"
+            # 只有一首或启用自动选首时，跳过选歌阶段
+            if len(results) == 1 or self.config.music.auto_select_first:
+                song = results[0]
+            elif self._should_select_with_llm(results):
+                song, reason = await self._select_song_with_llm(query, results)
+                if song is None:
+                    return await reject(reason)
+            elif for_tool:
+                song = results[0]
+            else:
+                # 多首结果时列出选择
+                async with self._choice_lock(stream_id):
+                    if not await self.ctx.send.text(self._format_results(results), stream_id):
+                        return False, "未能发送选歌列表，请重新点歌。"
+                    self._clean_expired_pending()
+                    self._pending_choices[stream_id] = (search, time.monotonic())
+                return True, f"找到{len(results)}首歌曲，已列出供用户选择"
 
-        sent, message = await self._play_selected(song, search, stream_id)
-        if not sent:
-            return await reject(message)
-        return True, message
+            sent, message = await self._play_selected(song, search, stream_id)
+            if sent:
+                return True, message
+            # B 站搜索页只有视频标题，无法按歌名和歌手换源。仅自动点歌可用原关键词继续向后搜。
+            if explicit_platform or song.platform != "bilibili" or song.work_key() is not None:
+                return await reject(message)
+            platforms = platforms[platforms.index(song.platform) + 1:]
+            if not platforms:
+                return await reject(message)
+            video_error = message
 
     # ===== Tool 组件 =====
 
@@ -1287,16 +1634,23 @@ class MusicPlugin(MaiBotPlugin):
             return None
         platform, song_id = resolved
         if platform == "qq":
-            detail = await self._get_api().get_qq_song_detail(song_id)
-            if detail is not None and detail.song_id == song_id:
-                return detail
+            try:
+                detail = await self._get_api().get_qq_song_detail(song_id)
+            except MusicAPIResponseError as exc:
+                self.ctx.logger.warning("歌单未能获取 QQ 音乐歌曲详情，将按歌曲 ID %s 添加：%s", song_id, exc)
+            else:
+                if detail is not None and detail.song_id == song_id:
+                    return detail
         return SongInfo(song_id, "", "", "", platform)
 
     async def _playlist_search(self, keyword: str) -> List[SongInfo]:
         first, _, rest = keyword.partition(" ")
         platform = normalize_platform(first) if rest.strip() else None
         query = rest.strip() if platform else keyword
-        batch = await self._first_results(query, self._search_platforms(platform), limit=min(self.config.music.search_limit, 10))
+        batch = await self._first_results(
+            query, self._search_platforms(platform), limit=min(self.config.music.search_limit, 10),
+            automatic=platform is None,
+        )
         if not batch.songs:
             raise PlaylistError(batch.reason)
         return batch.songs
@@ -1305,7 +1659,7 @@ class MusicPlugin(MaiBotPlugin):
         return await self._send_song(song, stream_id, silent=True)
 
     async def _is_playlist_group_manager(self, metadata: Any, group_id: str, user_id: str) -> bool:
-        if not isinstance(metadata, Mapping) or metadata.get("relayed_by_plugin"):
+        if not isinstance(metadata, Mapping):
             raise PlaylistError("无法核验这条消息的群管理身份。")
         if metadata.get("napcat_message_type") != "group":
             raise PlaylistError("当前消息来源不支持核验 QQ 群管理身份。")
@@ -1353,9 +1707,10 @@ class MusicPlugin(MaiBotPlugin):
         group_id = raw_group_id.strip() if isinstance(raw_group_id, str) else ""
         message_info = message.get("message_info") if isinstance(message, Mapping) else None
         metadata = message_info.get("additional_config") if isinstance(message_info, Mapping) else None
+        relayed_by_plugin = isinstance(metadata, Mapping) and bool(metadata.get("relayed_by_plugin"))
         can_clear_private = (
             raw_group_id == "" and isinstance(message_info, Mapping) and message_info.get("group_info") is None
-            and isinstance(metadata, Mapping) and not metadata.get("relayed_by_plugin")
+            and isinstance(metadata, Mapping)
         )
         check_group_manager = (
             partial(self._is_playlist_group_manager, metadata, group_id, user_id)
@@ -1364,7 +1719,7 @@ class MusicPlugin(MaiBotPlugin):
         try:
             success, response = await self._playlist.handle(
                 command, stream_id=stream_id.strip(), user_id=user_id,
-                prefix=prefix, is_operator=kwargs.get("is_local_operator") is True,
+                prefix=prefix, relayed_by_plugin=relayed_by_plugin,
                 check_group_manager=check_group_manager,
                 can_clear_private=can_clear_private,
             )
@@ -1567,33 +1922,48 @@ class MusicPlugin(MaiBotPlugin):
         description="解析音乐链接和音乐卡片，发送语音音频",
         mode=HookMode.BLOCKING,
         order="normal",
-        timeout_ms=(_AUTO_PARSE_BUDGET_SECONDS + 10) * 1000,
+        timeout_ms=(_AUTO_PARSE_BUDGET_SECONDS + 5) * 1000,
     )
     async def handle_music_url_parse(self, **kwargs: Any) -> dict[str, Any]:
         """解析消息中的音乐链接和音乐分享卡片，发送音乐卡片和语音。
 
         Returns:
-            dict: 确认发送成功返回 abort，未处理、发送失败或超时返回 continue。
+            dict: 确认发送成功返回 abort，未处理、发送失败或超时未确认返回 continue。
         """
-        budget = asyncio.timeout(_AUTO_PARSE_BUDGET_SECONDS)
+        message = kwargs.get("message")
+        if not isinstance(message, dict):
+            return {"action": "continue"}
+        remaining = float(_AUTO_PARSE_BUDGET_SECONDS)
+        # 新版宿主提供本机接收时间。平台 timestamp 可能来自转发或离线消息。
+        received_at = message.get("received_at")
+        if received_at is not None:
+            try:
+                received = datetime.fromisoformat(received_at)
+            except (TypeError, ValueError):
+                self.ctx.logger.warning("消息接收时间格式无效，跳过自动解析音乐")
+                return {"action": "continue"}
+            remaining -= max(0.0, (datetime.now(received.tzinfo) - received).total_seconds())
+        if remaining <= 0:
+            return {"action": "continue"}
+
+        budget = asyncio.timeout(remaining)
+        token = _AUTO_PARSE_CONFIRMED.set(False)
         try:
             async with budget:
-                return await self._parse_incoming_music(kwargs.get("message"))
+                return await self._parse_incoming_music(message)
         except TimeoutError:
             if not budget.expired():
                 raise
+            if _AUTO_PARSE_CONFIRMED.get():
+                self.ctx.logger.warning("音乐已确认发送，后续处理超过自动解析时限")
+                return {"action": "abort"}
             self.ctx.logger.warning("自动解析音乐超过 %s 秒，未确认发送，放行原消息", _AUTO_PARSE_BUDGET_SECONDS)
             return {"action": "continue"}
+        finally:
+            _AUTO_PARSE_CONFIRMED.reset(token)
 
-    async def _parse_incoming_music(self, message: Any) -> Dict[str, str]:
-        if not message:
-            return {"action": "continue"}
-
+    async def _parse_incoming_music(self, message: Dict[str, Any]) -> Dict[str, str]:
         # 提取消息文本和 session_id
-        # SDK 保证 message 为 dict，非 dict 的情况不做处理
-        if not isinstance(message, dict):
-            return {"action": "continue"}
-
         text = message.get("processed_plain_text") or ""
         session_id = str(message.get("session_id", ""))
         message_id = str(message.get("message_id", ""))
@@ -1609,7 +1979,8 @@ class MusicPlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         prefix = self.config.music.command_prefix
-        if re.match(rf"^{re.escape(prefix)}点歌(?:\s|$)", text) or parse_playlist_command(prefix, message, text):
+        command_text = _music_command_text(message, text)
+        if re.match(rf"^{re.escape(prefix)}点歌(?:\s|$)", command_text) or parse_playlist_command(prefix, message, text):
             return {"action": "continue"}
 
         # ── 1. 音乐卡片解析 ──
@@ -1655,7 +2026,7 @@ class MusicPlugin(MaiBotPlugin):
                     ]
                     if not platforms:
                         return {"action": "continue"}
-                    batch = await self._first_results(card_info.query, platforms, limit=1)
+                    batch = await self._first_results(card_info.query, platforms, limit=1, automatic=not card_info.platform)
                     if not batch.songs:
                         self.ctx.logger.info("音乐卡片搜索未取得结果: %s", batch.reason)
                         return {"action": "continue"}
