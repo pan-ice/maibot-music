@@ -1,4 +1,4 @@
-"""音乐插件 — 搜索点歌、解析音乐链接，发送语音音频。"""
+"""音乐插件 — 搜索点歌、解析音乐链接，发送卡片、语音、音频文件或视频。"""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from .console_playlists import (
 from .credential_fields import BILIBILI_LOGIN_HINT, CREDENTIAL_FIELDS
 from .credential_refresh import CredentialStore
 from .error_log import PluginErrorLog
+from .file_delivery import FileRoutes
 from .kugou_playback import KUGOU_COOKIE_NAMES, split_legacy_kugou_cookie
 from .music_api import MusicSearchClient, resolve_audio_source
 from .music_console import SearchResults, console_operation, platform_summary, validate_page, validate_playlist_number
@@ -47,12 +48,14 @@ from .playlist import PLAYLIST_COMMAND_PATTERN, PLAYLIST_EXPORT_FILENAME, Playli
 from .playlist_store import PlaylistError, PlaylistStore
 from .public_sources import normalize_bilibili_sessdata
 from .song_ranking import ALBUM_SORT_STRATEGIES, SongSortStrategy, song_strategy_rank
+from .temporary_audio import StagedAudioFile, host_attachment_limit_mib, prepare_audio_file
 from .url_parser import extract_urls, parse_music_card_text, parse_music_url, public_song_page
 
 MusicPlatform = Literal["163", "qq", "kugou", "bilibili"]
 _DEFAULT_SEARCH_LIMIT = 5
 # 适配器的入站调用最多等待 30 秒，给取消清理和宿主后续处理留出时间。
 _AUTO_PARSE_BUDGET_SECONDS = 20
+_PLAYBACK_TIMEOUT_MS = 180_000
 # 每次 Hook 单独记录适配器回执，登记歌单和释放缓存的耗时不能推翻发送结果。
 _AUTO_PARSE_CONFIRMED: ContextVar[bool | None] = ContextVar("music_auto_parse_confirmed", default=None)
 _GROUP_ROLE_TIMEOUT_SECONDS = 8
@@ -105,7 +108,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.27.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.28.0", description="配置版本", json_schema_extra={"label": "配置版本"})
 
 
 class ArtistAliasConfig(PluginConfigBase):
@@ -233,13 +236,13 @@ class MusicConfig(PluginConfigBase):
             "hint": "关闭「自动播放第一首」后，搜到多首候选时由模型选歌。",
         },
     )
-    play_mode: Literal["voice", "card"] = Field(
+    play_mode: Literal["voice", "card", "file"] = Field(
         default="card",
-        description="发送方式：语音或卡片。",
+        description="歌曲以语音、音乐卡片或音频文件发送。",
         json_schema_extra={
             "label": "歌曲发送方式",
-            "hint": "B 站跟随卡片模式时发送原站链接；如需语音或视频，请在 B 站设置中单独选择。",
-            "i18n": {"zh-CN": {"choice:voice": "语音", "choice:card": "卡片"}},
+            "hint": "音频文件发送 MP3 或 M4A，无需共享目录。超过内联上限时需适配器支持分块上传。B 站跟随卡片模式时发送原站链接。",
+            "i18n": {"zh-CN": {"choice:voice": "语音", "choice:card": "卡片", "choice:file": "音频文件"}},
         },
     )
     voice_source: Literal["local", "remote"] = Field(
@@ -496,14 +499,17 @@ class BilibiliConfig(PluginConfigBase):
         default="", repr=False, description="同一会话 Cookie 中的 DedeUserID，用于核验账号",
         json_schema_extra={"group": _REFRESH_GROUP, "label": "账号 ID（DedeUserID，可选）"},
     )
-    output_mode: Literal["inherit", "voice", "video"] = Field(
+    output_mode: Literal["inherit", "voice", "video", "file"] = Field(
         default="inherit",
-        description="B 站发送方式：跟随音乐设置、语音或视频",
+        description="B 站可跟随音乐设置，或单独发送语音、视频、音频文件",
         json_schema_extra={
             "label": "B 站发送方式",
             "hint": "单独选择语音或视频时使用共享缓存；充电专属须经 B 站确认有观看权。",
             "i18n": {
-                "zh-CN": {"choice:inherit": "跟随音乐设置", "choice:voice": "音频（语音）", "choice:video": "视频"},
+                "zh-CN": {
+                    "choice:inherit": "跟随音乐设置", "choice:voice": "音频（语音）",
+                    "choice:video": "视频", "choice:file": "音频文件",
+                },
             },
         },
     )
@@ -550,11 +556,15 @@ class _SongSearch:
     album_ownership: Dict[str, AlbumOwnership]
 
 
+class _FileDeliveryUnconfirmed(MusicPlaybackError):
+    """附件已提交，无法确认是否投递，继续换源有重复发送的风险。"""
+
+
 # ===== 插件主类 =====
 
 
 class MusicPlugin(MaiBotPlugin):
-    """音乐插件 — 搜索点歌、解析音乐链接，发送语音音频。"""
+    """音乐插件 — 搜索点歌、解析音乐链接，发送卡片、语音、音频文件或视频。"""
 
     config_model = MusicPluginConfig
     _playlist: PlaylistFeature | None = None
@@ -568,6 +578,9 @@ class MusicPlugin(MaiBotPlugin):
         self._cache_cleanup_task: asyncio.Task[None] | None = None
         self._media_send_condition = asyncio.Condition()
         self._media_lifecycle_lock = asyncio.Lock()
+        # 限制同时下载、编码和上传的歌曲数量。
+        self._file_send_slots = asyncio.Semaphore(2)
+        self._file_routes = FileRoutes()
         self._active_media_sends = 0
         self._stopping_audio_cache = False
         self._media_unavailable: str | None = None
@@ -600,6 +613,7 @@ class MusicPlugin(MaiBotPlugin):
         return {
             "revision": self._config_revision, "fields": settings_fields(self.config),
             "available_platforms": list(get_args(MusicPlatform)),
+            "host_attachment_limit_mib": host_attachment_limit_mib(),
         }
 
     @API("music_console_save_settings", description="保存音乐插件基础配置或平台自动续期开关", public=False)
@@ -710,6 +724,7 @@ class MusicPlugin(MaiBotPlugin):
         song = self._console_results.resolve(ref)
         return await add_to_playlist(
             self.ctx, self._console_store(), song, target=target, collection_id=collection_id, playlist_id=playlist_id,
+            recording_id=await self._playlist_recording_id(song),
         )
 
     @API("music_console_remove_track", description="从指定歌单移除一首曲目", public=False)
@@ -903,7 +918,7 @@ class MusicPlugin(MaiBotPlugin):
     async def _start_audio_cache(self) -> None:
         """按当前配置初始化语音和视频的共享缓存。"""
         music = self.config.music
-        needs_cache = self.config.bilibili.output_mode != "inherit" or (
+        needs_cache = self.config.bilibili.output_mode in {"voice", "video"} or (
             music.play_mode == "voice" and music.voice_source == "local"
         )
         if not needs_cache:
@@ -989,7 +1004,7 @@ class MusicPlugin(MaiBotPlugin):
         return [explicit_platform] if explicit_platform else list(self.config.music.platform_priority)
 
     def _requires_kugou_login(self, platform: str) -> bool:
-        # 酷狗允许匿名搜索，但可播卡和语音都需要登录。自动点歌不能把原站链接当成播放成功。
+        # 酷狗允许匿名搜索，但可播卡、语音和文件都需要登录。自动点歌不能把原站链接当成播放成功。
         return platform == "kugou" and not self.config.kugou.KuGoo
 
     def _format_results(self, results: list[SongInfo]) -> str:
@@ -1108,6 +1123,42 @@ class MusicPlugin(MaiBotPlugin):
             finally:
                 await self._release_media_send()
 
+    async def _send_audio_file(self, song: SongInfo, stream_id: str) -> bool:
+        """小文件走宿主文件段，大文件在同一适配器暂存并投递。"""
+        async with self._file_send_slots:
+            await self._acquire_media_send()
+            try:
+                if self._requires_kugou_login(song.platform):
+                    raise MusicPlaybackError("发送酷狗音频文件需要填写酷狗登录凭证 KuGoo。")
+                target = self._file_routes.current(stream_id)
+                payload = await prepare_audio_file(
+                    self._get_api(), song, self.ctx.paths.runtime_dir, self.config.music,
+                    stage=partial(target.stage, self.ctx) if target else None,
+                )
+                if isinstance(payload, StagedAudioFile):
+                    if target is None:
+                        raise MusicPlaybackError("缺少文件接收方，已停止发送。")
+                    await target.verify(self.ctx)
+                    delivery = target.send(self.ctx, payload)
+                else:
+                    # SDK 的 send.custom 快捷方法会在 content 和 data 各放一份附件，超过宿主单帧限制。
+                    delivery = self.ctx.call_capability(
+                        "send.custom", message_type="file", content=payload, stream_id=stream_id,
+                        storage_message=False, return_details=True,
+                    )
+                try:
+                    result = await delivery
+                    if await self._remember_song_delivery(result, song, stream_id):
+                        return True
+                except Exception as exc:
+                    # 不记录可能含整个附件的原始 RPC 异常。
+                    self.ctx.logger.warning("音频文件发送异常：%s", type(exc).__name__)
+                raise _FileDeliveryUnconfirmed(
+                    "适配器未确认音频文件发送，请先核对聊天记录，再检查适配器的文件支持和大小限制。"
+                )
+            finally:
+                await self._release_media_send()
+
     async def _send_bilibili_video(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
         """下载 B 站授权的完整 MP4，并以适配器视频消息发送。"""
         _source, media_cache = await self._acquire_media_send(force_local=True)
@@ -1142,7 +1193,7 @@ class MusicPlugin(MaiBotPlugin):
             await self.ctx.send.text(f"B 站视频未发送：{failure}", stream_id)
         return False
 
-    def _send_mode(self, song: SongInfo) -> Literal["voice", "video", "card", "original_page"]:
+    def _send_mode(self, song: SongInfo) -> Literal["voice", "video", "card", "file", "original_page"]:
         if song.platform == "bilibili":
             override = self.config.bilibili.output_mode
             if override != "inherit":
@@ -1166,14 +1217,17 @@ class MusicPlugin(MaiBotPlugin):
         return await self._remember_song_delivery(result, song, stream_id)
 
     async def _send_song(self, song: SongInfo, stream_id: str, *, silent: bool = False) -> bool:
-        """按平台能力和播放配置发送语音、视频、卡片或原站链接。"""
+        """按平台能力和播放配置发送语音、音频文件、视频、卡片或原站链接。"""
         mode = self._send_mode(song)
         if mode == "original_page":
             return await self._send_original_page(song, stream_id)
         if mode == "card":
             return await self._send_music_card(song, stream_id, silent=silent)
 
+        label = {"file": "音频文件", "video": "视频", "voice": "语音"}[mode]
         try:
+            if mode == "file":
+                return await self._send_audio_file(song, stream_id)
             if mode == "video":
                 return await self._send_bilibili_video(song, stream_id, silent=silent)
             return await self._send_voice_audio(song, stream_id, silent=silent)
@@ -1184,7 +1238,6 @@ class MusicPlugin(MaiBotPlugin):
             await self.ctx.send.text(str(exc), stream_id)
             return False
         except AudioCacheError as exc:
-            label = "视频" if mode == "video" else "语音"
             reason = f"{PLATFORM_NAMES[song.platform]}{label}发送失败：{exc}"
             if silent:
                 raise MusicPlaybackError(reason) from exc
@@ -1192,11 +1245,11 @@ class MusicPlugin(MaiBotPlugin):
             await self.ctx.send.text(reason, stream_id)
             return False
         except Exception:
-            self.ctx.logger.exception("发送语音音频异常: %s %s", song.platform, song.song_id)
+            self.ctx.logger.exception("发送%s异常: %s %s", label, song.platform, song.song_id)
 
         if not silent:
             display = song.display().strip() or f"{PLATFORM_NAMES[song.platform]}分享的歌曲"
-            await self.ctx.send.text(f"「{display}」的语音音频发送失败", stream_id)
+            await self.ctx.send.text(f"「{display}」的{label}发送失败", stream_id)
         return False
 
     # ===== 生命周期 =====
@@ -1214,7 +1267,8 @@ class MusicPlugin(MaiBotPlugin):
             raise
         self._playlist = PlaylistFeature(
             playlist, send_text=self._playlist_text, send_file=self._playlist_file,
-            search=self._playlist_search, resolve_link=self._playlist_song_from_link, play=self._play_playlist_song,
+            search=self._playlist_search, resolve_link=self._playlist_song_from_link,
+            recording_id=self._playlist_recording_id, play=self._play_playlist_song,
         )
         self.ctx.logger.info("音乐插件已加载")
 
@@ -1224,6 +1278,7 @@ class MusicPlugin(MaiBotPlugin):
             async with self._media_cache_transition(stopping=True):
                 await self._dispose_media_services()
             self._pending_choices.clear()
+            self._file_routes.clear()
         finally:
             self._playlist = None
             if self._error_log is not None:
@@ -1270,7 +1325,7 @@ class MusicPlugin(MaiBotPlugin):
         try:
             api = self._get_api()
             results = await api.search(query, platform, limit=limit)
-            if results and platform == "bilibili" and (automatic or self._send_mode(results[0]) in {"voice", "video"}):
+            if results and platform == "bilibili" and (automatic or self._send_mode(results[0]) in {"voice", "video", "file"}):
                 bilibili_denied = await api.get_bilibili_denied_ids(results)
             elif results and strategy in ALBUM_SORT_STRATEGIES:
                 album_ownership = await api.get_album_ownership(platform, results)
@@ -1431,7 +1486,7 @@ class MusicPlugin(MaiBotPlugin):
     def _delivery_message(self, song: SongInfo, sent: bool) -> str:
         mode = self._send_mode(song)
         labels = {
-            "voice": "音频（语音）", "video": "视频", "card": "可播卡", "original_page": "原站链接",
+            "voice": "音频（语音）", "file": "音频文件", "video": "视频", "card": "可播卡", "original_page": "原站链接",
         }
         output = PLATFORM_NAMES[song.platform] + labels[mode]
         display = song.display().strip() or song.song_id
@@ -1445,6 +1500,8 @@ class MusicPlugin(MaiBotPlugin):
         async for candidate in self._song_sources(song, search, platforms):
             try:
                 sent = await self._send_song(candidate, stream_id, silent=True)
+            except _FileDeliveryUnconfirmed:
+                raise
             except MusicPlatformUnavailable as exc:
                 if candidate is song:
                     access_error = str(exc)
@@ -1565,7 +1622,10 @@ class MusicPlugin(MaiBotPlugin):
                     self._pending_choices[stream_id] = (search, time.monotonic())
                 return True, f"找到{len(results)}首歌曲，已列出供用户选择"
 
-            sent, message = await self._play_selected(song, search, stream_id)
+            try:
+                sent, message = await self._play_selected(song, search, stream_id)
+            except _FileDeliveryUnconfirmed as exc:
+                return await reject(str(exc))
             if sent:
                 return True, message
             # B 站搜索页只有视频标题，无法按歌名和歌手换源。仅自动点歌可用原关键词继续向后搜。
@@ -1580,8 +1640,9 @@ class MusicPlugin(MaiBotPlugin):
 
     @Tool(
         "search_and_play_music",
+        timeout_ms=_PLAYBACK_TIMEOUT_MS,
         description=(
-            "搜索歌曲并按平台能力发送语音、视频、卡片或原站链接。用户指定音乐平台时传 music_platform；"
+            "搜索歌曲并按平台能力发送语音、音频文件、视频、卡片或原站链接。用户指定音乐平台时传 music_platform；"
             "未指定时只按已配置的平台优先级搜索。不要把原站链接说成已播放，不要在工具返回失败后重复调用。"
         ),
         parameters=[
@@ -1614,7 +1675,8 @@ class MusicPlugin(MaiBotPlugin):
         if not query.strip():
             return {"name": _TOOL_NAME, "content": "请提供歌曲名或关键词"}
 
-        sent, message = await self._do_search_and_send(query, music_platform, stream_id, for_tool=True)
+        with self._file_routes.bind(self._file_routes.recent(stream_id)):
+            sent, message = await self._do_search_and_send(query, music_platform, stream_id, for_tool=True)
         return {"name": _TOOL_NAME, "content": message if sent else f"{message} 请不要重复调用本工具。"}
 
     # ===== Command 组件 =====
@@ -1627,6 +1689,14 @@ class MusicPlugin(MaiBotPlugin):
         return await self.ctx.send.custom(
             "file", {"url": f"base64://{encoded}", "name": PLAYLIST_EXPORT_FILENAME}, stream_id, storage_message=False,
         )
+
+    async def _playlist_recording_id(self, song: SongInfo) -> str:
+        if song.platform == "kugou" and song.song_id.startswith(("slug:", "mixsong:")):
+            try:
+                return await self._get_api().get_kugou_recording_id(song.song_id)
+            except MusicPlaybackError as exc:
+                raise PlaylistError(f"无法核对酷狗歌单曲目：{exc}") from exc
+        return song.song_id
 
     async def _playlist_song_from_link(self, url: str) -> SongInfo | None:
         resolved = await self._resolve_music_link(url)
@@ -1693,7 +1763,7 @@ class MusicPlugin(MaiBotPlugin):
             raise PlaylistError(query_error)
         return role in ("owner", "admin")
 
-    @Command("歌单", description="管理当前群或私聊中的歌单", pattern=PLAYLIST_COMMAND_PATTERN)
+    @Command("歌单", description="管理当前群或私聊中的歌单", pattern=PLAYLIST_COMMAND_PATTERN, timeout_ms=_PLAYBACK_TIMEOUT_MS)
     async def handle_playlist_command(self, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, bool]:
         prefix = self.config.music.command_prefix
         message = kwargs.get("message")
@@ -1717,12 +1787,13 @@ class MusicPlugin(MaiBotPlugin):
             if command.action in {"移除", "清空", "确认清空"} and group_id and kwargs.get("platform") == "qq" else None
         )
         try:
-            success, response = await self._playlist.handle(
-                command, stream_id=stream_id.strip(), user_id=user_id,
-                prefix=prefix, relayed_by_plugin=relayed_by_plugin,
-                check_group_manager=check_group_manager,
-                can_clear_private=can_clear_private,
-            )
+            with self._file_routes.command(kwargs):
+                success, response = await self._playlist.handle(
+                    command, stream_id=stream_id.strip(), user_id=user_id,
+                    prefix=prefix, relayed_by_plugin=relayed_by_plugin,
+                    check_group_manager=check_group_manager,
+                    can_clear_private=can_clear_private,
+                )
         except sqlite3.Error:
             self.ctx.logger.exception("歌单数据库操作失败")
             response = "无法访问歌单数据库，请查看插件日志。"
@@ -1732,6 +1803,7 @@ class MusicPlugin(MaiBotPlugin):
 
     @Command(
         "点歌",
+        timeout_ms=_PLAYBACK_TIMEOUT_MS,
         description="点歌命令，搜索歌曲并列出选择",
         pattern=rf"^(?P<pfx>\S)点歌(?:\s+(?P<platform>{PLATFORM_COMMAND_PATTERN}))?\s+(?P<query>.+)$",
     )
@@ -1766,11 +1838,13 @@ class MusicPlugin(MaiBotPlugin):
             await self.ctx.send.text(f"用法：{configured_pfx}点歌 [163|qq|B站|酷狗] <歌曲名或单曲链接>", stream_id)
             return False, "缺少歌曲名", True
 
-        success, message = await self._do_search_and_send(query, platform_hint, stream_id)
+        with self._file_routes.command(kwargs):
+            success, message = await self._do_search_and_send(query, platform_hint, stream_id)
         return success, message, True
 
     @Command(
         "选歌",
+        timeout_ms=_PLAYBACK_TIMEOUT_MS,
         description="选择搜索结果中的歌曲",
         pattern=r"^(?P<pfx>\S)选歌\s+(?P<index>\d+)$",
     )
@@ -1820,7 +1894,11 @@ class MusicPlugin(MaiBotPlugin):
                 return False, "序号超出范围", True
 
             song = results[index - 1]
-            sent, message = await self._play_selected(song, search, stream_id)
+            try:
+                with self._file_routes.command(kwargs):
+                    sent, message = await self._play_selected(song, search, stream_id)
+            except _FileDeliveryUnconfirmed as exc:
+                sent, message = False, str(exc)
             if sent or song.platform not in self._search_platforms(search.explicit_platform):
                 self._pending_choices.pop(stream_id, None)
             if not sent:
@@ -1919,13 +1997,13 @@ class MusicPlugin(MaiBotPlugin):
     @HookHandler(
         "chat.receive.after_process",
         name="music_url_parser",
-        description="解析音乐链接和音乐卡片，发送语音音频",
+        description="解析音乐链接和音乐卡片，按配置发送歌曲",
         mode=HookMode.BLOCKING,
         order="normal",
         timeout_ms=(_AUTO_PARSE_BUDGET_SECONDS + 5) * 1000,
     )
     async def handle_music_url_parse(self, **kwargs: Any) -> dict[str, Any]:
-        """解析消息中的音乐链接和音乐分享卡片，发送音乐卡片和语音。
+        """解析消息中的音乐链接和音乐分享卡片，按配置发送歌曲。
 
         Returns:
             dict: 确认发送成功返回 abort，未处理、发送失败或超时未确认返回 continue。
@@ -1933,6 +2011,7 @@ class MusicPlugin(MaiBotPlugin):
         message = kwargs.get("message")
         if not isinstance(message, dict):
             return {"action": "continue"}
+        target = self._file_routes.observe(message)
         remaining = float(_AUTO_PARSE_BUDGET_SECONDS)
         # 新版宿主提供本机接收时间。平台 timestamp 可能来自转发或离线消息。
         received_at = message.get("received_at")
@@ -1950,7 +2029,11 @@ class MusicPlugin(MaiBotPlugin):
         token = _AUTO_PARSE_CONFIRMED.set(False)
         try:
             async with budget:
-                return await self._parse_incoming_music(message)
+                with self._file_routes.bind(target):
+                    return await self._parse_incoming_music(message)
+        except _FileDeliveryUnconfirmed as exc:
+            self.ctx.logger.warning("自动解析音乐未确认投递：%s", exc)
+            return {"action": "continue"}
         except TimeoutError:
             if not budget.expired():
                 raise
@@ -2051,7 +2134,7 @@ class MusicPlugin(MaiBotPlugin):
                 continue
 
             platform, song_id = result
-            # 按当前播放配置发送，语音模式下会补查平台音轨信息。
+            # 按当前播放配置发送，语音和文件模式下会补查平台音轨信息。
             sent = await self._send_song(
                 SongInfo(
                     song_id=song_id,

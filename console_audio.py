@@ -3,23 +3,21 @@
 from __future__ import annotations
 
 from base64 import b64encode
-from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from secrets import token_hex
-from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Dict, Iterator
+from typing import TYPE_CHECKING, Any, Dict
 
 import asyncio
 import logging
 
 import httpx
 
-from .audio_cache import AudioCacheError, MusicAudioCache, _run_disk_io
-from .music_api import MusicSearchClient, resolve_audio_source
+from .audio_cache import AudioCacheError, _run_disk_io
+from .music_api import MusicSearchClient
 from .music_models import MusicPlatformUnavailable, SongInfo
-from .url_parser import public_song_page, split_http_url
+from .temporary_audio import TemporaryAudio
+from .url_parser import public_song_page
 
 if TYPE_CHECKING:
     from .plugin import MusicConfig
@@ -28,38 +26,17 @@ _CHUNK_BYTES = 360 * 1024  # Base64 编码后 480 KiB，留出 JSON 字段空间
 _IDLE_SECONDS = 60
 _MAX_PLAYBACKS = 2
 _EXPIRED = "播放任务已结束，请重新播放。"
-_DOWNLOAD_HTTP = ContextVar("music_console_download", default=False)
-_CDN_DOMAINS = {"163": ("music.163.com", "music.126.net"), "qq": ("qq.com", "qqmusic.com")}
 logger = logging.getLogger("maibot-music.console")
-
-
-@contextmanager
-def _hide_media_urls() -> Iterator[None]:
-    """HTTP 诊断可能包含带签名的播放地址，只过滤本次取源任务。"""
-    def visible(record: logging.LogRecord) -> bool:
-        return not _DOWNLOAD_HTTP.get()
-
-    loggers = [logging.getLogger(name) for name in ("httpx", "httpcore.http11", "httpcore.http2")]
-    token = _DOWNLOAD_HTTP.set(True)
-    for http_logger in loggers:
-        http_logger.addFilter(visible)
-    try:
-        yield
-    finally:
-        for http_logger in loggers:
-            http_logger.removeFilter(visible)
-        _DOWNLOAD_HTTP.reset(token)
 
 
 @dataclass
 class _Playback:
+    audio: TemporaryAudio
     task: asyncio.Task[None] = field(init=False)
     timer: asyncio.TimerHandle | None = None
     path: Path | None = None
     error: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    resources: ExitStack = field(default_factory=ExitStack)
-    client: httpx.AsyncClient | None = None
 
     def touch(self) -> None:
         if self.timer:
@@ -101,7 +78,7 @@ class ConsoleAudio:
         if public_song_page(song.platform, song.song_id) is None:
             return {"error": "歌曲标识无效，请重新搜索。"}
         ticket = token_hex(16)
-        job = self._jobs[ticket] = _Playback()
+        job = self._jobs[ticket] = _Playback(TemporaryAudio(self._runtime_dir, self._limit, self._timeout))
         job.task = asyncio.create_task(self._serve(job, api, song), name="maibot-music-console-audio")
         job.touch()
 
@@ -115,49 +92,11 @@ class ConsoleAudio:
         job.task.add_done_callback(finished)
         return {"ticket": ticket}
 
-    def _new_cache(self, job: _Playback, platform: str) -> MusicAudioCache:
-        """由工作线程建立临时目录和 HTTPS 客户端，取消期间也能回收两者。"""
-        async def check_cdn(request: httpx.Request) -> None:
-            # 酷狗和 B 站已有逐跳校验，另外两家由请求钩子逐跳检查。
-            if platform not in _CDN_DOMAINS:
-                return
-            parts = split_http_url(str(request.url))
-            if not parts or not parts.hostname or not any(
-                parts.hostname == domain or parts.hostname.endswith("." + domain) for domain in _CDN_DOMAINS[platform]
-            ):
-                raise AudioCacheError("音频来源不属于所选平台")
-
-        directory = job.resources.enter_context(TemporaryDirectory(prefix="console-audio-", dir=self._runtime_dir))
-        job.client = httpx.AsyncClient(
-            timeout=self._timeout, trust_env=False, follow_redirects=True, max_redirects=3,
-            event_hooks={"request": [check_cdn]},
-        )
-        return MusicAudioCache(
-            directory, "", max_size_bytes=self._limit, max_file_size_bytes=self._limit,
-            expire_seconds=_IDLE_SECONDS, download_timeout_seconds=self._timeout, client=job.client,
-        )
-
-    async def _prepare(self, job: _Playback, api: MusicSearchClient, song: SongInfo) -> None:
-        cache_id, url, backups = await resolve_audio_source(api, song, mp3_only=True)
-        if not url:
-            job.error = "平台未返回可播放的音频，请检查登录状态和曲目权限。"
-            return
-        try:
-            cache = await _run_disk_io(self._new_cache, job, song.platform)
-            await cache.initialize()
-            path = await cache.get_or_download(song.platform, cache_id, url, *backups)
-            await cache.release(path)
-        finally:
-            if job.client is not None:
-                await job.client.aclose()
-        job.path = path
-
     async def _serve(self, job: _Playback, api: MusicSearchClient, song: SongInfo) -> None:
         try:
             try:
-                with _hide_media_urls():
-                    async with asyncio.timeout(self._timeout + 30):
-                        await self._prepare(job, api, song)
+                async with asyncio.timeout(self._timeout + 30):
+                    job.path = await job.audio.download(api, song)
             except (TimeoutError, httpx.TimeoutException):
                 job.error = "准备音频超时，请稍后重试。"
             except MusicPlatformUnavailable:
@@ -171,7 +110,7 @@ class ConsoleAudio:
             await asyncio.Event().wait()
         finally:
             async with job.lock:
-                await _run_disk_io(job.resources.close)
+                await job.audio.close()
 
     async def read(self, ticket: str, offset: int) -> Dict[str, Any]:
         """同一偏移可重复查询，读取只更新缓存访问时间，不结束任务或删除文件。"""

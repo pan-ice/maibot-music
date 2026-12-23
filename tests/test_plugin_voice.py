@@ -145,7 +145,7 @@ async def test_unexpected_search_error_keeps_traceback_logging() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_search_protocol_errors_log_reasons_without_traceback() -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
@@ -178,7 +178,7 @@ async def test_tool_search_protocol_errors_log_reasons_without_traceback() -> No
 
 @pytest.mark.asyncio
 async def test_music_card_search_protocol_error_logs_reason_without_traceback() -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(

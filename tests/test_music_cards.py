@@ -44,8 +44,10 @@ def test_legacy_card_settings_migrate_without_plugin_signing() -> None:
     }
     assert all(qq_fields[name]["input_type"] == "password" for name in ("qqmusic_key", "refresh_key", "refresh_token"))
     play_mode = sections["music"]["fields"]["play_mode"]
-    assert play_mode["choices"] == ["voice", "card"]
-    assert play_mode["i18n"]["zh-CN"] == {"choice:voice": "语音", "choice:card": "卡片"}
+    assert play_mode["choices"] == ["voice", "card", "file"]
+    assert play_mode["i18n"]["zh-CN"] == {"choice:voice": "语音", "choice:card": "卡片", "choice:file": "音频文件"}
+    bilibili = sections["bilibili"]["fields"]["output_mode"]
+    assert "file" in bilibili["choices"] and bilibili["i18n"]["zh-CN"]["choice:file"] == "音频文件"
 
     legacy_config = plugin.build_default_config()
     default_qq = legacy_config["qq"].copy()

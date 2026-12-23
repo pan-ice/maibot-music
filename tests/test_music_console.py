@@ -72,6 +72,8 @@ def test_console_exposes_private_bindings_and_confirms_destructive_actions(plugi
     }
     assert not any(field.get("required") for field in properties.values())
     assert set(properties["platform_priority"]["items"]["choices"]) == {"163", "qq", "kugou", "bilibili"}
+    assert set(properties["play_mode"]["choices"]) == {"card", "voice", "file"}
+    assert set(properties["bilibili_output_mode"]["choices"]) == {"inherit", "voice", "video", "file"}
     assert set(properties["artist_aliases"]["items"]["properties"]) == {"name", "aliases"}
     components = {entry["name"]: entry["metadata"] for entry in plugin.get_components() if entry["type"] == "API"}
     for name, binding in {**queries, **page["actions"]}.items():
@@ -268,6 +270,10 @@ async def test_auto_preview_uses_guest_bilibili_or_continues_past_blocked_source
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("platform", "play_mode", "override", "expected"), [
     ("qq", "voice", "inherit", "voice"),
+    ("qq", "file", "inherit", "file"),
+    ("bilibili", "file", "inherit", "file"),
+    ("bilibili", "card", "file", "file"),
+    ("bilibili", "file", "video", "video"),
     ("kugou", "voice", "inherit", "original_page"),
     ("bilibili", "card", "inherit", "original_page"),
     ("bilibili", "card", "video", "video"),

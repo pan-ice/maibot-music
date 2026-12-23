@@ -60,9 +60,20 @@ async def _reload(plugin: MusicPlugin, path: Path) -> Dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "limit"), [("1.4.5", 11), ("v1.4.6", 23), ("1.5.0-snapshot.42", 23)])
+async def test_console_reports_host_file_limit_separately_from_editable_settings(
+    plugin: MusicPlugin, monkeypatch: pytest.MonkeyPatch, version: str, limit: int,
+) -> None:
+    monkeypatch.setenv("MAIBOT_HOST_VERSION", version)
+    snapshot = await plugin.music_console_settings()
+    assert snapshot["host_attachment_limit_mib"] == limit
+    assert "host_attachment_limit_mib" not in snapshot["fields"]
+
+
+@pytest.mark.asyncio
 async def test_settings_only_expose_editable_values_and_follow_external_updates(plugin: MusicPlugin, path: Path) -> None:
     snapshot = await plugin.music_console_settings()
-    assert set(snapshot) == {"revision", "fields", "available_platforms"}
+    assert set(snapshot) == {"revision", "fields", "available_platforms", "host_attachment_limit_mib"}
     assert snapshot["revision"] == (await plugin.music_console_status())["revision"]
     assert snapshot["available_platforms"] == ["163", "qq", "kugou", "bilibili"]
     assert snapshot["fields"] == {

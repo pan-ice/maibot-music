@@ -259,7 +259,7 @@ async def create_collection(store: PlaylistStore, name: str) -> Dict[str, Any]:
 
 async def add_to_playlist(
     ctx: PluginContext, store: PlaylistStore, song: SongInfo, *, target: str = "", collection_id: int = 0,
-    playlist_id: int = 0,
+    playlist_id: int = 0, recording_id: str | None = None,
 ) -> Dict[str, Any]:
     """目标必须唯一。按宿主最新列表重查会话，不能按旧页位置或名称推断。"""
     validate_playlist_number(collection_id, allow_zero=True)
@@ -267,7 +267,9 @@ async def add_to_playlist(
     if not isinstance(target, str) or sum(map(bool, (target, collection_id, playlist_id))) != 1:
         raise PlaylistError("请只选择一张目标歌单。")
     if collection_id:
-        name, number, added = await asyncio.to_thread(store.add_collection_track, collection_id, song)
+        name, number, added = await asyncio.to_thread(
+            store.add_collection_track, collection_id, song, recording_id=recording_id,
+        )
         return {"id": collection_id, "name": name, "kind": "collection", "number": number, "added": added}
 
     if playlist_id:
@@ -280,7 +282,9 @@ async def add_to_playlist(
             raise PlaylistError("目标会话已不可用，请重新选择。")
         stream = sessions[session_id]
         kind, name = stream["chat_type"], _name(stream, target[:6])
-    playlist_id, number, added = await asyncio.to_thread(store.add_session_track, session_id, "", song)
+    playlist_id, number, added = await asyncio.to_thread(
+        store.add_session_track, session_id, "", song, recording_id=recording_id,
+    )
     return {"id": playlist_id, "name": name, "kind": kind, "number": number, "added": added}
 
 

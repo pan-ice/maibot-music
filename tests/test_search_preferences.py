@@ -328,12 +328,12 @@ def test_song_sort_strategy_is_a_localized_webui_select() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("output_mode", "play_mode", "filter_results"), [
     ("voice", "card", True), ("video", "card", True), ("inherit", "voice", True),
-    ("inherit", "card", False),
+    ("file", "card", True), ("inherit", "file", True), ("inherit", "card", False),
 ])
 async def test_bilibili_permission_filter_only_applies_to_media_candidates(
     music_plugin: MusicPlugin,
-    output_mode: Literal["voice", "video", "inherit"],
-    play_mode: Literal["voice", "card"],
+    output_mode: Literal["voice", "video", "file", "inherit"],
+    play_mode: Literal["voice", "card", "file"],
     filter_results: bool,
 ) -> None:
     music_plugin.config.bilibili.output_mode = output_mode
@@ -644,9 +644,9 @@ async def test_next_listed_platform_is_searched_if_first_has_no_results(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("play_mode", ["card", "voice"])
+@pytest.mark.parametrize("play_mode", ["card", "voice", "file"])
 async def test_guest_order_skips_login_only_platforms_before_presenting_choices(
-    music_plugin: MusicPlugin, play_mode: Literal["card", "voice"],
+    music_plugin: MusicPlugin, play_mode: Literal["card", "voice", "file"],
 ) -> None:
     config = music_plugin.build_default_config()
     config["music"].update(platform_priority=["qq", "kugou", "163"], play_mode=play_mode)

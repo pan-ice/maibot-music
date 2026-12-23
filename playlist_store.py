@@ -124,7 +124,9 @@ class PlaylistStore:
         _, number, added = self.add_session_track(session_id, user_id, song)
         return number, added
 
-    def add_session_track(self, session_id: str, user_id: str, song: SongInfo) -> Tuple[int, int, bool]:
+    def add_session_track(
+        self, session_id: str, user_id: str, song: SongInfo, *, recording_id: str | None = None,
+    ) -> Tuple[int, int, bool]:
         with self._connect(write=True) as db:
             db.execute(
                 "INSERT INTO playlists(session_id) VALUES (?) ON CONFLICT(session_id) DO NOTHING", (session_id,),
@@ -132,21 +134,33 @@ class PlaylistStore:
             playlist_id, number = db.execute(
                 "SELECT id, next_number FROM playlists WHERE session_id = ?", (session_id,),
             ).fetchone()
-            number, added = self._append(db, playlist_id, number, song, collection=False, user_id=user_id)
+            number, added = self._append(
+                db, playlist_id, number, song, collection=False, user_id=user_id, recording_id=recording_id,
+            )
             return playlist_id, number, added
 
     @staticmethod
     def _append(
-        db: sqlite3.Connection, playlist_id: int, number: int, song: SongInfo, *, collection: bool, user_id: str = "",
+        db: sqlite3.Connection, playlist_id: int, number: int, song: SongInfo, *, collection: bool,
+        recording_id: str | None, user_id: str = "",
     ) -> Tuple[int, bool]:
         """独立歌单无添加者列。会话中的控制台操作以空字符串区分于聊天用户。"""
         data = _song_data(song)
         tracks = "collection_tracks" if collection else "playlist_tracks"
+        # 唯一索引存已核对的曲目标识，JSON 保留添加时的原链接供播放和导出。
+        key = song.song_id if recording_id is None else recording_id
         existing = db.execute(
-            f"SELECT number FROM {tracks} WHERE playlist_id = ? AND platform = ? AND song_id = ?",
-            (playlist_id, song.platform, song.song_id),
+            f"SELECT number, song_id FROM {tracks} WHERE playlist_id = ? AND platform = ? AND song_id IN (?, ?) "
+            "ORDER BY song_id = ? DESC LIMIT 1",
+            (playlist_id, song.platform, key, song.song_id, key),
         ).fetchone()
         if existing is not None:
+            if existing[1] != key:
+                # 旧记录再次通过同一分享页核验后，只更新查重键，保留原编号与添加人。
+                db.execute(
+                    f"UPDATE {tracks} SET song_id = ? WHERE playlist_id = ? AND number = ?",
+                    (key, playlist_id, existing[0]),
+                )
             return existing[0], False
         count = db.execute(f"SELECT count(*) FROM {tracks} WHERE playlist_id = ?", (playlist_id,)).fetchone()[0]
         if count >= PLAYLIST_LIMIT:
@@ -155,13 +169,13 @@ class PlaylistStore:
         if collection:
             db.execute(
                 "INSERT INTO collection_tracks VALUES (?, ?, ?, ?, ?, ?)",
-                (playlist_id, number, song.platform, song.song_id, search_text, data),
+                (playlist_id, number, song.platform, key, search_text, data),
             )
             db.execute("UPDATE collections SET next_number = ? WHERE id = ?", (number + 1, playlist_id))
         else:
             db.execute(
                 "INSERT INTO playlist_tracks VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (playlist_id, number, song.platform, song.song_id, user_id, search_text, data),
+                (playlist_id, number, song.platform, key, user_id, search_text, data),
             )
             db.execute("UPDATE playlists SET next_number = ? WHERE id = ?", (number + 1, playlist_id))
         return number, True
@@ -191,10 +205,12 @@ class PlaylistStore:
             raise PlaylistError("独立歌单不存在，请刷新歌单列表。")
         return row
 
-    def add_collection_track(self, playlist_id: int, song: SongInfo) -> Tuple[str, int, bool]:
+    def add_collection_track(
+        self, playlist_id: int, song: SongInfo, *, recording_id: str | None = None,
+    ) -> Tuple[str, int, bool]:
         with self._connect(write=True) as db:
             name, number = self._collection(db, playlist_id)
-            number, added = self._append(db, playlist_id, number, song, collection=True)
+            number, added = self._append(db, playlist_id, number, song, collection=True, recording_id=recording_id)
             return name, number, added
 
     def get_collection_track(self, playlist_id: int, number: int) -> PlaylistTrack:

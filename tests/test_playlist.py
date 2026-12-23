@@ -43,9 +43,12 @@ def delivery() -> SimpleNamespace:
 
 @pytest.fixture
 def feature(store: PlaylistStore, delivery: SimpleNamespace) -> PlaylistFeature:
+    async def recording_id(track: SongInfo) -> str:
+        return track.song_id
+
     return PlaylistFeature(
         store, send_text=delivery.text, send_file=delivery.file,
-        search=delivery.search, resolve_link=delivery.resolve, play=delivery.play,
+        search=delivery.search, resolve_link=delivery.resolve, recording_id=recording_id, play=delivery.play,
     )
 
 

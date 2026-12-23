@@ -3,11 +3,72 @@ from typing import Dict, List, Mapping
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
+import logging
 
 import pytest
 
 from maibot_music_test_target import credential_refresh
 from maibot_music_test_target.credential_refresh import CredentialRefresh, LoginRequired, RefreshUpdate
+from maibot_music_test_target.http_logging import hide_private_http_logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["renew", "install"])
+async def test_unexpected_worker_error_is_reported_before_close_without_secrets(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stage: str,
+) -> None:
+    error = OSError("private-cookie")
+    renew = AsyncMock(return_value=RefreshUpdate({"SESSDATA": "new-session"}))
+    install = Mock()
+    if stage == "renew":
+        renew.side_effect = error
+    else:
+        install.side_effect = error
+    worker = CredentialRefresh(
+        "B 站", tmp_path / "session.json", {"SESSDATA": "old-session"}, ("SESSDATA",), renew, install,
+    )
+    await worker.start()
+    assert worker._task is not None
+    async with asyncio.timeout(2):
+        assert await asyncio.gather(worker._task, return_exceptions=True) == [error]
+    assert worker.status()["state"] == "error"
+    assert "B 站" in caplog.text and "OSError" in caplog.text
+    assert "private-cookie" not in caplog.text
+    await worker.close()
+    assert caplog.text.count("OSError") == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_removes_log_filters_and_reports_no_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    started = asyncio.Event()
+    loggers = [logging.getLogger(name) for name in ("httpx", "httpcore.http11", "httpcore.http2")]
+    filters = [logger.filters.copy() for logger in loggers]
+
+    async def renew(values: Dict[str, str]) -> None:
+        async with credential_refresh.refresh_http_client({}, cookies=values) as client:
+            assert not client.trust_env
+            for logger in loggers:
+                logger.warning("private-cookie")
+            started.set()
+            await asyncio.Event().wait()
+
+    worker = CredentialRefresh(
+        "B 站", tmp_path / "session.json", {"SESSDATA": "old-session"}, ("SESSDATA",), renew, Mock(),
+    )
+    await worker.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+    finally:
+        with hide_private_http_logs():
+            await worker.close()
+            # 并发的续期任务结束后，仍在下载的任务需要继续隐藏签名地址。
+            for logger in loggers:
+                logger.warning("private-audio-url")
+    assert worker.status()["state"] == "stopped"
+    assert [logger.filters for logger in loggers] == filters
+    assert "private-" not in caplog.text and "异常退出" not in caplog.text
 
 
 @pytest.mark.asyncio

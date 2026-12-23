@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from maibot_sdk.context import PluginContext, PluginPaths
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Literal
@@ -12,6 +13,8 @@ import pytest
 
 from maibot_music_test_target.kugou_playback import KugouPlayback
 from maibot_music_test_target.music_models import MusicPlaybackError, SongInfo
+from maibot_music_test_target.playlist import PlaylistCommand
+from maibot_music_test_target.playlist_store import PlaylistPermissionError, PlaylistStore
 from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
 
 _HASH = "A" * 32
@@ -28,6 +31,99 @@ def _info(**fields: Any) -> Dict[str, Any]:
 def _page(**fields: Any) -> str:
     tracks = [{"hash": _HASH, "album_id": "42", "mixsongid": 120, "encode_album_audio_id": "mix120", **fields}]
     return f"<script>var dataFromSmarty = {json.dumps(tracks)}, other = 42;</script>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_first", [True, False])
+async def test_playlist_matches_shares_replies_and_search_without_playback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search_first: bool,
+) -> None:
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = MusicPluginConfig()
+    plugin._ctx = PluginContext("github.pan-ice.music", paths=PluginPaths(runtime_dir=tmp_path, data_dir=tmp_path))
+    plugin.ctx.send.text = AsyncMock(return_value=True)
+    plugin.ctx.chat.get_all_streams = AsyncMock(return_value=[
+        {"session_id": "group", "chat_type": "group", "group_name": "音乐社"},
+    ])
+    await plugin.on_load()
+    feature = plugin._playlist
+    assert feature is not None
+    store = feature.store
+    share = "https://www.kugou.com/mixsong/mix120.html"
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "www.kugou.com" and "cookie" not in request.headers
+        requests.append(request.url.path)
+        return httpx.Response(200, text=_page())
+
+    async def add(argument: str = "", reply: str = "") -> str:
+        success, text = await feature.handle(
+            PlaylistCommand("添加", argument, reply), stream_id="group", user_id="owner", prefix="/",
+            relayed_by_plugin=False,
+        )
+        assert success, text
+        return text
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+            monkeypatch.setattr(plugin._get_api(), "_kugou", KugouPlayback(client, {}))
+            ref = plugin._console_results.remember(_SONG)
+            target = (await plugin.music_console_playlists(kind="destinations"))["items"][0]["target"]
+            if search_first:
+                assert (await plugin.music_console_add_track(ref, target=target))["added"]
+                assert not requests
+                assert "已包含 #1" in await add(share)
+            else:
+                assert "已添加 #1" in await add(share)
+                assert not (await plugin.music_console_add_track(ref, target=target))["added"]
+                assert share in store.export("group").decode()
+                with pytest.raises(PlaylistPermissionError):
+                    store.remove("group", 1, "other")
+            store.remember("group", "reply", SongInfo("slug:oldslug", "", "", "", "kugou"))
+            assert "已包含 #1" in await add(reply="reply")
+            assert requests == ["/mixsong/mix120.html", "/song/oldslug.html"]
+            assert store.snapshot("group").total == 1
+            reopened = PlaylistStore(store.path)
+            assert reopened.add("group", "other", _SONG) == (1, False)
+            other_album = SongInfo(f"{_HASH}:43", "", "", "", "kugou")
+            assert reopened.add("group", "other", other_album) == (2, True)
+            wrong_page = "https://www.kugou.com/mixsong/different.html"
+            success, text = await feature.handle(
+                PlaylistCommand("添加", wrong_page, ""), stream_id="group", user_id="owner", prefix="/",
+                relayed_by_plugin=False,
+            )
+            assert not success and "未确认链接" in text
+            assert reopened.snapshot("group").total == 2
+    finally:
+        await plugin.on_unload()
+
+
+@pytest.mark.asyncio
+async def test_unknown_album_does_not_merge_distinct_kugou_shares() -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=_page(album_id=0)))
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+        player = KugouPlayback(client, {})
+        assert await player.recording_id("slug:oldslug") == "slug:oldslug"
+        assert await player.recording_id("mixsong:mix120") == "mixsong:mix120"
+
+
+def test_rechecking_legacy_playlist_keys_preserves_number_and_original_share(tmp_path: Path) -> None:
+    store = PlaylistStore(tmp_path / "playlists.sqlite3")
+    store.initialize()
+    share = SongInfo("mixsong:mix120", "", "", "", "kugou")
+    assert store.add("group", "member", share) == (1, True)
+    assert store.add_session_track("group", "other", share, recording_id=_SONG.song_id) == (1, 1, False)
+    assert store.add("group", "other", _SONG) == (1, False)
+    assert store.get("group", 1).song == share
+    with pytest.raises(PlaylistPermissionError):
+        store.remove("group", 1, "other")
+
+    collection = store.create_collection("独立歌单")
+    assert store.add_collection_track(collection, share) == ("独立歌单", 1, True)
+    assert store.add_collection_track(collection, share, recording_id=_SONG.song_id) == ("独立歌单", 1, False)
+    assert store.add_collection_track(collection, _SONG) == ("独立歌单", 1, False)
+    assert store.get_collection_track(collection, 1).song == share
 
 
 @pytest.mark.asyncio

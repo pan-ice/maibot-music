@@ -73,6 +73,10 @@ class AudioCacheError(Exception):
     """音频缓存操作失败。"""
 
 
+class MediaSizeLimitError(AudioCacheError):
+    """媒体的声明大小或实际下载字节数超出了本次下载的限制。"""
+
+
 class _MediaCDNError(AudioCacheError):
     """当前 CDN 地址或响应不可用，不代表整条音轨不可用。"""
 
@@ -289,7 +293,7 @@ class MusicAudioCache:
                 response.raise_for_status()
                 expected_length = None
                 identity = response.headers.get("content-encoding", "identity").strip().lower() == "identity"
-                if is_public_media and response.status_code == 206:
+                if response.status_code == 206:
                     content_range = response.headers.get("content-range", "")
                     requested_range = re.fullmatch(r"bytes 0-([0-9]+)/([0-9]+)", content_range)
                     if not identity or not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
@@ -297,7 +301,7 @@ class MusicAudioCache:
                         raise _MediaCDNError(f"{media_label} CDN 未返回完整{media_item}")
                     expected_length = int(requested_range[2])
                     if expected_length > self.max_file_size_bytes:
-                        raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                        raise MediaSizeLimitError(f"{media_label}文件超过缓存单文件大小限制")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type and content_type not in _MEDIA_CONTENT_TYPES[media_format]:
                     raise _MediaCDNError(f"{media_label}响应不是 {media_format.upper()} 媒体")
@@ -311,7 +315,7 @@ class MusicAudioCache:
                     if declared_size < 0 or (expected_length is not None and expected_length != declared_size):
                         raise _MediaCDNError(f"{media_label} CDN 响应长度不一致")
                     if declared_size > self.max_file_size_bytes:
-                        raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                        raise MediaSizeLimitError(f"{media_label}文件超过缓存单文件大小限制")
                     if identity:
                         expected_length = declared_size
                     if (identity and expected_hash and response.headers.get("etag", "").lower() == f'"{expected_hash}"'
@@ -331,7 +335,7 @@ class MusicAudioCache:
                             continue
                         total_size += len(chunk)
                         if total_size > self.max_file_size_bytes:
-                            raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                            raise MediaSizeLimitError(f"{media_label}文件超过缓存单文件大小限制")
                         if digest is not None:
                             digest.update(chunk)
                         await _run_disk_io(file.write, chunk)

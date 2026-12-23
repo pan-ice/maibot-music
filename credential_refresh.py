@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -20,12 +19,12 @@ import httpx
 
 from .audio_cache import _run_disk_io
 from .credential_fields import ACCOUNT_CONFLICT, account_conflicts
+from .http_logging import hide_private_http_logs
 
 logger = logging.getLogger("maibot-music.api.credentials")
 
 RETRY_SECONDS = 3600
 REFRESH_SECONDS = 12 * 3600
-_REFRESH_HTTP = ContextVar("music_refresh_http", default=False)
 
 
 class CredentialRefreshError(Exception):
@@ -42,31 +41,17 @@ class RefreshUpdate:
     confirm: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
 
 
-class _RefreshLogFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not _REFRESH_HTTP.get()
-
-
 @asynccontextmanager
 async def refresh_http_client(
     headers: Mapping[str, str], *, cookies: Dict[str, str] | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
-    loggers = [logging.getLogger(name) for name in ("httpx", "httpcore.http11", "httpcore.http2")]
-    log_filter = _RefreshLogFilter()
-    for http_logger in loggers:
-        http_logger.addFilter(log_filter)
-    scope = _REFRESH_HTTP.set(True)
-    try:
+    with hide_private_http_logs():
         client = await asyncio.to_thread(
             httpx.AsyncClient,
             headers=headers, cookies=cookies, timeout=8, follow_redirects=False, trust_env=False,
         )
         async with client:
             yield client
-    finally:
-        _REFRESH_HTTP.reset(scope)
-        for http_logger in loggers:
-            http_logger.removeFilter(log_filter)
 
 
 def is_cookie_value(value: object) -> TypeGuard[str]:
@@ -279,6 +264,12 @@ class CredentialRefresh:
                 self._state, self._message = "scheduled", "已读取上次保存的凭证，等待定时检查。"
                 self._next_check_at = now + delay
         self._task = asyncio.create_task(self._run(delay), name=f"maibot-music-refresh-{self._label}")
+        self._task.add_done_callback(self._report_failure)
+
+    def _report_failure(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            # 异常原文可能包含凭证、请求参数或响应内容。
+            logger.error("%s续期任务异常退出：%s", self._label, type(exc).__name__)
 
     async def close(self) -> None:
         if not self._stop.is_set():
@@ -288,8 +279,6 @@ class CredentialRefresh:
                 self._task.cancel()
         if self._task is not None:
             await asyncio.wait((self._task,))
-            if not self._task.cancelled():
-                self._task.result()
 
     async def _wait_for_attempt(self, delay: float) -> bool:
         if delay > 0 and not self._stop.is_set():

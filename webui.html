@@ -500,13 +500,14 @@
             <section class="maibot-card">
               <h3>发送方式</h3>
               <div class="editor-fields">
-                <label>歌曲发送方式<select class="maibot-select" name="play_mode"><option value="card">音乐卡片</option><option value="voice">语音</option></select></label>
+                <label>歌曲发送方式<select class="maibot-select" name="play_mode"><option value="card">音乐卡片</option><option value="voice">语音</option><option value="file">音频文件</option></select></label>
                 <label>语音音频来源<select class="maibot-select" name="voice_source"><option value="local">本地缓存</option><option value="remote">远程音频地址</option></select></label>
                 <label class="wide">B 站发送方式
-                  <select class="maibot-select" name="bilibili_output_mode"><option value="inherit">跟随音乐设置</option><option value="voice">音频（语音）</option><option value="video">视频</option></select>
+                  <select class="maibot-select" name="bilibili_output_mode"><option value="inherit">跟随音乐设置</option><option value="voice">音频（语音）</option><option value="file">音频文件</option><option value="video">视频</option></select>
                   <span class="sub">跟随卡片模式时发送原站链接。单独选择语音或视频时使用共享缓存。</span>
                 </label>
               </div>
+              <p id="file-mode-note" class="notice" hidden>发送 MP3 或 M4A，无需共享目录。当前 MaiBot 内联上限为 <span id="host-file-limit"></span> MiB。超出时，支持分块上传的 SnowLuma 或 NapCat 会合并为一个文件发送。单曲仍受缓存容量和单文件上限限制。</p>
             </section>
             <section class="maibot-card">
               <h3>自动解析</h3>
@@ -562,7 +563,7 @@ const $ = id => document.getElementById(id);
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const names = new Map([...$('source').options].map(option => [option.value, option.text]));
 const icons = { '163': 'disc', qq: 'note', kugou: 'headphones', bilibili: 'tv' };
-const modes = { card: '音乐卡片', voice: '语音', video: '视频', original_page: '原站链接' };
+const modes = { card: '音乐卡片', voice: '语音', file: '音频文件', video: '视频', original_page: '原站链接' };
 const states = {
   disabled: ['续期已关闭', ''], unconfigured: ['未配置', ''], incomplete: ['续期未配置', ''],
   checking: ['检查中', 'running'], scheduled: ['待检查', 'running'], refreshed: ['已换发', 'positive'],
@@ -932,6 +933,8 @@ function settingsChanged() {
   $('alias-empty').hidden = !!$('alias-list').childElementCount;
   $('alias-list').hidden = !$('alias-empty').hidden;
   const controls = $('settings').querySelector('fieldset').elements;
+  controls.voice_source.disabled = controls.play_mode.value !== 'voice';
+  $('file-mode-note').hidden = controls.play_mode.value !== 'file' && controls.bilibili_output_mode.value !== 'file';
   controls.llm_select_song.disabled = controls.auto_select_first.checked;
   controls.auto_parse_bilibili_url.disabled = !controls.auto_parse_url.checked;
   showError('settings', '');
@@ -939,12 +942,13 @@ function settingsChanged() {
 }
 $('settings-content').oninput = settingsChanged;
 async function renderSettings() {
-  const { revision: version, fields, available_platforms } = await request('settings');
+  const { revision: version, fields, available_platforms, host_attachment_limit_mib } = await request('settings');
   if (settingsSnapshot?.awaitingReload && settingsSnapshot.revision === version) {
     settingsNote('基础配置已保存，仍在等待热更新。请稍后重新读取，若仍未生效请重载插件。');
     return;
   }
   observeConfig(version);
+  $('host-file-limit').textContent = host_attachment_limit_mib;
   renderPriority(fields.platform_priority, available_platforms);
   $('alias-list').replaceChildren();
   for (const item of fields.artist_aliases) addAliasRow(item.name, item.aliases);

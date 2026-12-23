@@ -1,18 +1,64 @@
-"""不发起网络请求，记录真实 CA 加载及缓存目录解析所在的线程。"""
+"""离线验证插件的直连策略、CA 加载和缓存目录初始化。"""
 
+from contextlib import AsyncExitStack
 from pathlib import Path
 from threading import get_ident
 from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import AsyncMock, Mock
 
+import anyio
+import asyncio
+import httpx
+import pytest
 import ssl
 
-import pytest
-
+from maibot_music_test_target.audio_cache import MusicAudioCache
 from maibot_music_test_target.credential_refresh import refresh_http_client
 from maibot_music_test_target.music_api import MusicSearchClient
 from maibot_music_test_target.plugin import MusicPlugin, MusicPluginConfig
+from maibot_music_test_target.temporary_audio import TemporaryAudio
+
+
+@pytest.mark.asyncio
+async def test_all_plugin_http_clients_connect_directly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """保留 HTTPX 的真实路由选择，在 TCP 连接前截断并核对目标。"""
+    for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(variable, "http://proxy.invalid:8080")
+    monkeypatch.setenv("NO_PROXY", "")
+    connect = AsyncMock(side_effect=OSError("offline route probe"))
+    monkeypatch.setattr(anyio, "connect_tcp", connect)
+
+    async with AsyncExitStack() as stack:
+        api = await asyncio.to_thread(
+            MusicSearchClient, napcat_url="http://onebot.invalid", bilibili_sessdata="offline",
+        )
+        stack.push_async_callback(api.close)
+        refresh = await stack.enter_async_context(refresh_http_client({}))
+        cache = await asyncio.to_thread(
+            MusicAudioCache, str(tmp_path), "", max_size_bytes=1024, max_file_size_bytes=1024,
+            download_timeout_seconds=5, expire_seconds=60,
+        )
+        stack.push_async_callback(cache.close)
+        audio = TemporaryAudio(tmp_path, 1024, 5)
+        stack.push_async_callback(audio.close)
+        temporary = await asyncio.to_thread(audio._new_cache, "163")
+        stack.push_async_callback(temporary._client.aclose)
+        for client, host in (
+            (api._netease_client, "music.163.com"), (api._qq_client, "u.y.qq.com"),
+            (api._kugou_client, "www.kugou.com"), (api._public_sources._client, "b23.tv"),
+            (api._public_sources._bilibili_client, "api.bilibili.com"), (api._napcat_client, "onebot.invalid"),
+            (refresh, "refresh.invalid"), (cache._client, "cache.invalid"),
+            (temporary._client, "m10.music.126.net"),
+        ):
+            assert client is not None and not client.trust_env
+            for scheme, port in (("http", 80), ("https", 443)):
+                connect.reset_mock()
+                with pytest.raises(httpx.ConnectError):
+                    await client.get(f"{scheme}://{host}/")
+                connect.assert_awaited_once()
+                assert connect.await_args.kwargs["remote_host"] == host
+                assert connect.await_args.kwargs["remote_port"] == port
 
 
 @pytest.fixture

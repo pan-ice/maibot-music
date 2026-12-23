@@ -115,6 +115,7 @@ class PlaylistFeature:
         send_file: Callable[[bytes, str], Awaitable[bool]],
         search: Callable[[str], Awaitable[List[SongInfo]]],
         resolve_link: Callable[[str], Awaitable[SongInfo | None]],
+        recording_id: Callable[[SongInfo], Awaitable[str]],
         play: Callable[[SongInfo, str], Awaitable[bool]],
     ) -> None:
         self.store = store
@@ -122,6 +123,7 @@ class PlaylistFeature:
         self._send_file = send_file
         self._search = search
         self._resolve_link = resolve_link
+        self._recording_id = recording_id
         self._play = play
         self._pages: Dict[Tuple[str, str, str], _PageCursor] = {}
         self._choices: Dict[Tuple[str, str], _AddChoice] = {}
@@ -273,7 +275,8 @@ class PlaylistFeature:
         return sent, text
 
     async def _save(self, key: Tuple[str, str], song: SongInfo) -> Tuple[bool, str]:
-        number, added = await asyncio.to_thread(self.store.add, *key, song)
+        recording_id = await self._recording_id(song)
+        _, number, added = await asyncio.to_thread(self.store.add_session_track, *key, song, recording_id=recording_id)
         text = f"已添加 #{number}：{_display(song)}" if added else f"歌单已包含 #{number}。"
         return await self._send_text(text, key[0]), text
 
