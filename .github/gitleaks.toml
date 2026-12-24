@@ -1,0 +1,19 @@
+title = "音乐插件敏感信息检查"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "music-session"
+description = "疑似音乐平台登录或续期凭证"
+regex = '''(?i)\b(?:MUSIC_U|__csrf|qqmusic_key|KuGoo|SESSDATA|bili_jct|ac_time_value|refresh_key|refresh_token|access_token)\b["']?[ \t]*[:=][ \t]*["']?([a-z0-9%_./+~=-]{24,})(?:[\s;,"'&]|$)'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "已过期凭证的固定测试占位值"
+regexes = ['''^expired-netease-test-cookie$''']
+
+[[rules]]
+id = "music-private-file"
+description = "插件本地配置、会话、数据库或日志文件"
+path = '''(?i)(^|[/\\])(?:config\.toml|\.env(?:\..*)?|[^/\\]*-session\.json|[^/\\]+\.(?:db|sqlite3?|log)(?:-wal|-shm)?|(?:config_back|data|log)[/\\].*)$'''
