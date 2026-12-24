@@ -15,8 +15,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # 同一提交会触发 push 和 pull_request。分支保护只要求 PR 合并结果的检查。
   lint:
-    name: Ruff
+    name: ${{ github.event_name }} / Ruff
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -30,7 +31,7 @@ jobs:
       - run: uvx ruff@0.17.4 check --isolated --select E,F,B --ignore E501,E711 --target-version py313 --output-format github . .github/scripts
 
   verify:
-    name: ${{ matrix.check }}
+    name: ${{ github.event_name }} / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -61,7 +62,7 @@ jobs:
         run: .venv/bin/python -I -B .github/scripts/check_package.py
 
   secrets:
-    name: Gitleaks
+    name: ${{ github.event_name }} / Gitleaks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
