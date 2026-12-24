@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from html import unescape
 from html.parser import HTMLParser
+from ssl import SSLContext
 from typing import Any, Dict, List, Literal, Set, Tuple
 from urllib.parse import urljoin, urlsplit
 
@@ -83,9 +84,11 @@ class PublicMusicSources:
         timeout: float,
         *,
         bilibili_sessdata: str = "",
+        verify: SSLContext | Literal[True] = True,
     ) -> None:
         sessdata = normalize_bilibili_sessdata(bilibili_sessdata)
         self._client = httpx.AsyncClient(
+            verify=verify,
             headers={"User-Agent": PUBLIC_USER_AGENT},
             timeout=timeout,
             follow_redirects=False,
@@ -94,11 +97,17 @@ class PublicMusicSources:
         self._bilibili_client: httpx.AsyncClient | None = None
         if sessdata:
             self._bilibili_client = httpx.AsyncClient(
+                verify=verify,
                 headers={"User-Agent": PUBLIC_USER_AGENT, "Cookie": f"SESSDATA={sessdata}"},
                 timeout=timeout,
                 follow_redirects=False,
                 trust_env=False,
             )
+
+    def update_bilibili_sessdata(self, sessdata: str) -> None:
+        if self._bilibili_client is None:
+            raise RuntimeError("B 站登录客户端尚未初始化")
+        self._bilibili_client.headers["Cookie"] = f"SESSDATA={normalize_bilibili_sessdata(sessdata)}"
 
     async def close(self) -> None:
         try:

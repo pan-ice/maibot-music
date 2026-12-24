@@ -1,0 +1,1797 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音乐控制台</title>
+<style>
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { margin: 0; font-size: 14px; line-height: 1.55 }
+  main { max-width: 1320px; margin: auto; padding: 4px 3px 18px; overflow-wrap: anywhere }
+  h2, h3, p, dl, dd, fieldset { margin: 0 }
+  fieldset { min-inline-size: 0; padding: 0; border: 0 }
+  h2 { font-size: 17px; letter-spacing: .02em }
+  h3 { font-size: 15px }
+  button, input, select, textarea { font: inherit; color: inherit; min-width: 0 }
+  button { background: none; border: 0; cursor: pointer; padding: 0 }
+  button:disabled { cursor: not-allowed; opacity: .5 }
+  :is(button, input, select, textarea, summary):focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--maibot-primary) 65%, transparent) !important }
+  svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+  .row { display: flex; align-items: center; gap: 10px; min-width: 0 }
+  .spread { justify-content: space-between; flex-wrap: wrap }
+  .muted, dt, .sub { color: var(--maibot-muted); font-size: 13px }
+  .sub { margin-top: 3px }
+  .tabs { display: flex; gap: 26px; border-bottom: 1px solid var(--maibot-border); margin-bottom: 22px }
+  .tabs button { padding: 12px 2px; color: var(--maibot-muted); border-bottom: 2px solid transparent; margin-bottom: -1px; font-weight: 550; gap: 7px }
+  .tabs button[aria-selected=true] { color: var(--maibot-foreground); border-color: var(--maibot-primary); font-weight: 700 }
+  .tabs button:hover, .plain:hover { color: var(--maibot-foreground) }
+  .section-title { flex-wrap: wrap; gap: 8px; margin-bottom: 4px }
+  .tag { font-size: 12px; line-height: 1.5; font-weight: 500; border-radius: 5px; padding: 1px 7px; background: var(--maibot-soft); color: var(--maibot-muted) }
+  .test { background: color-mix(in srgb, #eea123 15%, transparent); color: #985908 }
+  .dark .test { color: #f8c475 }
+  main .maibot-button { white-space: nowrap; padding: 8px 13px; min-height: 36px; font-size: 13px }
+  main :is(.maibot-input, .maibot-select) { height: 39px; max-width: 100%; font-size: 14px }
+  main .maibot-card { min-width: 0; padding: 18px }
+  .error { margin-block: 14px; padding: 10px 14px; border-left: 3px solid var(--maibot-danger); background: color-mix(in srgb, var(--maibot-danger) 7%, transparent) }
+  .priority { margin-block: 20px 14px; padding: 13px 16px; gap: 14px; flex-wrap: wrap; background: var(--maibot-soft); border-radius: var(--maibot-radius) }
+  .priority strong { font-size: 13px }
+  #order { flex-wrap: wrap; gap: 8px; font-size: 13px }
+  .platform-grid { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .source { display: flex; flex-direction: column; gap: 14px }
+  .cover { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: #fff; background: var(--brand) }
+  .cover svg { width: 25px; height: 25px; stroke-width: 1.7 }
+  [data-source="163"] { --brand: #df404b }
+  [data-source="qq"] { --brand: #079771 }
+  [data-source="kugou"] { --brand: #2b7ae2 }
+  [data-source="bilibili"] { --brand: #d85086 }
+  .platform-name { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap }
+  .platform-name::before, .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--brand); flex: none }
+  .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 20px; color: var(--tone); background: color-mix(in srgb, var(--tone) 9%, transparent); --tone: var(--maibot-muted) }
+  .badge::before { background: currentColor }
+  .positive { --tone: #087956 }
+  .attention { --tone: #a05a0a }
+  .failure { --tone: #c43649 }
+  .running { --tone: #306bb2 }
+  .dark .positive { --tone: #5cd6b1 }
+  .dark .attention { --tone: #fdc677 }
+  .dark .failure { --tone: #ff96a3 }
+  .dark .running { --tone: #90bdff }
+  .source p { flex: 1; font-size: 13px }
+  .source dl { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-top: 13px; border-top: 1px solid var(--maibot-border) }
+  dt { font-size: 12px }
+  dd { margin-top: 3px; font-size: 13px; font-variant-numeric: tabular-nums }
+  .plain { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--maibot-muted); align-self: start }
+  .plain svg { width: 15px; height: 15px }
+  .plain:hover { text-decoration: underline }
+  .source p .plain { color: var(--maibot-foreground); text-decoration: underline; text-underline-offset: 3px }
+  .platform-actions { margin-top: 2px; gap: 10px }
+  .platform-actions .plain { align-self: center }
+  .platform-actions .maibot-button { padding: 6px 10px; min-height: 32px }
+  #editor { max-width: 850px; margin-inline: auto; min-width: 0 }
+  #editor h2 { margin-block: 2px }
+  .editor-title { margin-bottom: 18px }
+  .editor-body, .option-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px }
+  .editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; align-items: start }
+  .editor-fields label:not(.setting-switch) { display: grid; gap: 5px; min-width: 0; font-size: 13px; font-weight: 550 }
+  .editor-fields input:not([type=checkbox]) { width: 100%; font-weight: 400 }
+  .editor-fields label:only-child { grid-column: 1 / -1 }
+  .field-title { gap: 7px; flex-wrap: wrap }
+  .field-title small { font-size: 12px; font-weight: 400; color: var(--maibot-muted) }
+  .field-title .required { color: var(--maibot-primary); font-weight: 600 }
+  .editor-fields .sub { font-weight: 400; margin: 0 }
+  .notice { padding: 11px 14px; border-radius: var(--maibot-radius); font-size: 13px; background: var(--maibot-soft) }
+  #save-note { margin-top: 14px }
+  #editor-message { margin: 0; font-size: 13px }
+  #editor-actions { padding-top: 15px; border-top: 1px solid var(--maibot-border) }
+  #editor-actions .row { margin-left: auto }
+  #cookie-import { padding: 13px 14px; background: var(--maibot-soft); border-radius: var(--maibot-radius) }
+  #import-row { flex-wrap: wrap; margin-top: 9px }
+  #import-row input { flex: 1 1 170px }
+  #import-message { margin: 9px 0 0 }
+  #renewal-note, #optional-fields { border-top: 1px solid var(--maibot-border); padding-top: 14px }
+  #editor summary { cursor: pointer; font-weight: 600; font-size: 14px; list-style: none }
+  #editor summary::-webkit-details-marker { display: none }
+  #editor summary .muted { font-weight: 400; margin-left: auto }
+  #editor summary svg { width: 16px; height: 16px; transform: rotate(90deg) }
+  #editor details[open] > summary svg { transform: rotate(-90deg) }
+  #editor summary, #renewal-note .row { gap: 8px; flex-wrap: wrap }
+  .option-body { padding-top: 10px; gap: 12px }
+  #extra-fields { background: var(--maibot-soft); padding: 12px 14px; border-radius: var(--maibot-radius) }
+  #extra-fields summary { font-size: 13px }
+  #extra-fields summary svg { margin-left: auto }
+  #extra-fields[open] summary { margin-bottom: 12px }
+  .library { display: grid; grid-template-columns: minmax(248px, 28%) minmax(0, 1fr); gap: 16px; align-items: start; margin-top: 18px }
+  [role=search] { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+  [role=search] input { flex: 1 1 100px; width: 100% }
+  [role=search] select { flex: 0 1 155px }
+  #sessions { display: grid; gap: 4px; margin-top: 12px; max-height: 530px; overflow-y: auto; padding: 3px }
+  .session { text-align: left; border-radius: 8px; padding: 11px 10px; gap: 9px; width: 100%; font-weight: 500 }
+  .session span { flex: 1; overflow-wrap: anywhere }
+  .session small { flex: none; font-size: 12px; color: var(--maibot-muted); font-variant-numeric: tabular-nums }
+  .session svg { color: var(--maibot-muted) }
+  .session:hover { background: var(--maibot-soft) }
+  .session[aria-current=true] { background: color-mix(in srgb, var(--maibot-primary) 10%, var(--maibot-surface)); box-shadow: inset 3px 0 var(--maibot-primary); font-weight: 650 }
+  .pager { margin-top: 15px; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--maibot-muted) }
+  .pager .maibot-button { padding: 5px 9px; min-height: 30px }
+  #track-form { flex: 1 1 195px; max-width: 355px }
+  #track-tools { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--maibot-border) }
+  #track-head { margin-bottom: 14px }
+  #session-name { font-size: 17px }
+  .danger { color: var(--maibot-danger) }
+  .segmented { display: inline-flex; padding: 3px; background: var(--maibot-soft); border-radius: var(--maibot-radius); gap: 3px }
+  .segmented button { flex: 1; font-size: 13px; color: var(--maibot-muted); padding: 6px 14px; white-space: nowrap; border-radius: calc(var(--maibot-radius) * .8) }
+  .segmented button[aria-pressed=true] { font-weight: 650; color: var(--maibot-foreground); background: var(--maibot-surface); box-shadow: 0 1px 3px #10182816 }
+  .create-form { margin-top: 13px; padding: 14px; background: var(--maibot-soft); border-radius: var(--maibot-radius) }
+  .create-form input { flex: 1 1 180px }
+  .create-form label { font-weight: 600; font-size: 13px }
+  #picker { margin-top: 19px; padding-top: 16px; border-top: 1px solid var(--maibot-border) }
+  #picker-form { flex: 1 1 200px; max-width: 360px }
+  #choices { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; margin-top: 15px }
+  #choices .session { border: 1px solid var(--maibot-border); min-width: 0 }
+  #choices .empty { grid-column: 1 / -1 }
+  #target-note, #added-note, #library-note { margin-top: 14px }
+  .notice button { font-weight: 600; color: var(--maibot-foreground); text-decoration: underline; text-underline-offset: 3px }
+  .inline-actions { flex-wrap: wrap; gap: 8px }
+  #player { margin: 0 0 20px; padding: 13px 16px; background: color-mix(in srgb, var(--maibot-primary) 5%, var(--maibot-surface)); gap: 14px }
+  #player .cover { background: var(--maibot-primary); border-radius: 50%; color: var(--maibot-background); flex: none }
+  #playing { flex: 1 1 180px; min-width: 0 }
+  #playing strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block }
+  #playing p { font-size: 12px }
+  #player audio { flex: 2 1 295px; min-width: 0; width: 100%; height: 40px }
+  .icon-button { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--maibot-muted) }
+  .icon-button:hover { color: var(--maibot-foreground); background: var(--maibot-soft) }
+  .icon-button.danger:hover { background: color-mix(in srgb, var(--maibot-danger) 9%, transparent); color: var(--maibot-danger) }
+  .icon-button.listen { color: var(--maibot-foreground); background: var(--maibot-soft); border-radius: 50% }
+  .icon-button.listen:hover, .icon-button.listen[aria-current=true] { color: var(--maibot-background); background: var(--maibot-primary) }
+  .icon-button.listen svg { width: 16px; height: 16px }
+  .songs { table-layout: fixed }
+  main .songs :is(td, th) { padding: 12px 8px; font-size: 13px; vertical-align: middle }
+  main .songs th { text-align: left; font-weight: 500 }
+  main .songs :is(th, td):first-child { width: 48px; color: var(--maibot-muted); font-variant-numeric: tabular-nums }
+  .songs .album { width: 22%; color: var(--maibot-muted) }
+  .songs .operations { width: 96px; text-align: right }
+  .songs .controls { justify-content: flex-end; gap: 8px }
+  .songs .origin { width: 112px }
+  .songs .mode { width: 98px }
+  .songs strong { font-size: 14px; font-weight: 600 }
+  .compact-album { display: none }
+  .empty { padding: 54px 12px; display: grid; text-align: center; justify-items: center; gap: 9px; color: var(--maibot-muted); font-size: 13px }
+  .empty svg { width: 40px; height: 40px; stroke-width: 1.3; margin-bottom: 5px }
+  .empty strong { font-size: 15px; font-weight: 600; color: var(--maibot-foreground) }
+  #preview-form { margin-block: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--maibot-border) }
+  #preview-note { margin-bottom: 10px }
+  #settings-content { margin-top: 18px }
+  #settings-groups { max-width: 100%; flex-wrap: wrap }
+  #settings-groups button { padding-inline: 12px }
+  #settings-note, #discard-settings { margin-top: 12px }
+  #settings-changes { color: var(--maibot-primary); font-size: 13px; font-weight: 550 }
+  .settings-grid { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 14px; align-items: start }
+  .settings-grid .maibot-card { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) }
+  .settings-grid .wide { grid-column: 1 / -1 }
+  .settings-grid :is(.maibot-input, .maibot-select) { width: 100%; font-weight: 400 }
+  .settings-grid textarea.maibot-input { height: auto; resize: vertical; line-height: 1.6 }
+  .setting-switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 30px; cursor: pointer }
+  .setting-switch small { display: block; margin-top: 1px }
+  .setting-switch:has(:disabled) { color: var(--maibot-muted) }
+  .setting-switch input { appearance: none; margin: 0; flex: none; width: 36px; height: 21px; padding: 3px; cursor: pointer; background: color-mix(in srgb, var(--maibot-muted) 55%, transparent); border-radius: 12px }
+  .setting-switch input::before { content: ""; display: block; width: 15px; height: 15px; background: #fff; border-radius: 50%; box-shadow: 0 1px 3px #0002 }
+  .setting-switch input:checked { background: var(--maibot-primary) }
+  .setting-switch input:checked::before { transform: translateX(15px); background: var(--maibot-primary-foreground, #fff) }
+  .setting-switch input:disabled { cursor: not-allowed; opacity: .45 }
+  #priority-list { display: grid; gap: 6px; margin: 0; list-style: none; padding: 0; counter-reset: platform }
+  #priority-list li { padding: 4px 8px 4px 14px; background: var(--maibot-soft); border-radius: var(--maibot-radius); gap: 5px }
+  #priority-list li::before { counter-increment: platform; content: counter(platform); font-size: 12px; width: 18px; color: var(--maibot-muted) }
+  #priority-list .platform-name { flex: 1 }
+  #priority-list .up svg { transform: rotate(-90deg) }
+  #priority-list .down svg { transform: rotate(90deg) }
+  #priority-add { flex-wrap: wrap; gap: 8px }
+  #edit-priority { margin-left: auto; align-self: center }
+  #priority-add .maibot-button { font-size: 13px; min-height: 32px; padding: 5px 10px }
+  #alias-list { max-height: 420px; overflow: auto; margin: -3px; padding: 3px; display: grid; gap: 12px }
+  .alias-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 32px; align-items: start; gap: 8px }
+  .alias-row + .alias-row { border-top: 1px solid var(--maibot-border); padding-top: 12px }
+  .alias-row label { display: grid; gap: 4px; min-width: 0; font-size: 13px }
+  .alias-row button { margin-top: 28px }
+  [aria-busy=true] .refresh-icon { animation: spin 1.2s linear infinite }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  @media (prefers-reduced-motion: reduce) { [aria-busy=true] .refresh-icon { animation: none } }
+  @media (min-width: 1160px) { .platform-grid { grid-template-columns: repeat(4, minmax(0, 1fr)) } .source dl { grid-template-columns: 1fr } .source dl div { display: flex; justify-content: space-between; gap: 6px } dd { margin-top: 0 } }
+  @media (max-width: 900px) { .library { grid-template-columns: 1fr } #sessions { max-height: 240px } }
+  @media (max-width: 720px) {
+    .settings-grid { grid-template-columns: 1fr }
+    #settings-groups { display: flex }
+    #settings-groups button { padding-inline: 4px }
+    .tabs button svg { display: none }
+    #choices { grid-template-columns: 1fr }
+    #player audio { order: 3; flex-basis: 100% }
+    #player { gap: 9px; padding: 12px }
+    #player .cover { display: none }
+    #playing { flex-basis: 120px }
+    .editor-fields { grid-template-columns: 1fr }
+    #edit-mode { width: 100% }
+    #cookie-import, #extra-fields { padding: 11px }
+    #import-row input { flex-basis: 100% }
+    #parse-cookie { width: 100% }
+    #optional-fields > summary .muted { order: 1; flex-basis: 100% }
+    #optional-fields > summary svg { margin-left: auto }
+    .platform-grid { grid-template-columns: 1fr }
+    .tabs { gap: 12px; justify-content: space-between; margin-bottom: 18px }
+    .tabs button { font-size: 13px; padding: 10px 0; gap: 5px }
+    main .maibot-card { padding: 14px }
+    .priority { gap: 8px; margin-top: 14px }
+    #preview-form select { flex-basis: 100% }
+    #track-form { max-width: none }
+    .songs .album { display: none }
+    .compact-album { display: inline }
+    .songs .origin, .songs .mode { display: none }
+    .songs .operations { width: 80px }
+    .songs .controls { gap: 4px }
+    .compact-info { display: flex !important; margin-top: 5px; gap: 6px; flex-wrap: wrap; font-size: 12px }
+    main .songs :is(td, th) { padding: 11px 3px; font-size: 12px }
+    main .songs :is(th, td):first-child { width: 34px }
+    .songs .platform-name::before { display: none }
+    .songs .tag { padding: 2px 3px; white-space: nowrap }
+    .songs strong { font-size: 13px }
+    .sub { font-size: 12px }
+  }
+  .compact-info { display: none }
+  @media (max-width: 390px) {
+    .tabs { gap: 4px }
+    .alias-row { grid-template-columns: minmax(0, 1fr) 32px }
+    .alias-row label + label { grid-row: 2; grid-column: 1 / -1 }
+    #priority-list li { padding-left: 7px; gap: 2px }
+    .source dl { grid-template-columns: 1fr }
+    .source dl div { display: flex; align-items: center; justify-content: space-between }
+    #track-form { flex-basis: 100% }
+  }
+</style>
+</head>
+<body class="maibot-page">
+<svg width="0" height="0" style="display:none" aria-hidden="true">
+  <symbol id="i-disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M6 12a6 6 0 0 1 6-6m6 6a6 6 0 0 1-6 6"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V6l11-3v12M9 10l11-3"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></symbol>
+  <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 16v-4a9 9 0 1 1 18 0v4"/><rect x="3" y="12" width="5" height="8" rx="2"/><rect x="16" y="12" width="5" height="8" rx="2"/></symbol>
+  <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="4"/><path d="m7 3 4 4m6-4-4 4m-5 6v3m8-3v3"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 5h14M3 10h10M3 15h6m9 3V9l4 1.5"/><ellipse cx="15" cy="18" rx="3" ry="2.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 15-5l3 3m0-5v5h-5m5 6a9 9 0 0 1-15 5l-3-3m0 5v-5h5"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8Z" fill="currentColor"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="m5 5 10 7-10 7ZM19 5v14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-group" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 21v-2a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v2M16 5a3 3 0 0 1 0 6m2 4a5 5 0 0 1 4 5"/></symbol>
+  <symbol id="i-private" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></symbol>
+</svg>
+<main>
+  <nav class="tabs" role="tablist" aria-label="音乐控制台">
+    <button id="tab-status" class="row" role="tab" aria-selected="true" aria-controls="status"><svg aria-hidden="true"><use href="#i-disc"/></svg>平台状态</button>
+    <button id="tab-library" class="row" role="tab" aria-selected="false" aria-controls="library" tabindex="-1"><svg aria-hidden="true"><use href="#i-list"/></svg>歌单管理</button>
+    <button id="tab-preview" class="row" role="tab" aria-selected="false" aria-controls="preview" tabindex="-1"><svg aria-hidden="true"><use href="#i-search"/></svg>搜歌试听</button>
+    <button id="tab-settings" class="row" role="tab" aria-selected="false" aria-controls="settings" tabindex="-1"><svg aria-hidden="true"><use href="#i-settings"/></svg>基础配置</button>
+  </nav>
+  <section id="player" class="maibot-card row spread" aria-label="在线试听" hidden>
+    <span class="cover"><svg aria-hidden="true"><use href="#i-disc"/></svg></span>
+    <div id="playing"><strong id="now-title"></strong><p class="muted" id="now-state" role="status"></p></div>
+    <audio id="audio" controls controlslist="nodownload" preload="metadata" hidden></audio>
+    <div class="row">
+      <button id="next" class="icon-button" title="下一首" aria-label="下一首" hidden><svg aria-hidden="true"><use href="#i-next"/></svg></button>
+      <button id="stop" class="icon-button" title="停止播放" aria-label="停止播放"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+  </section>
+  <section id="status" role="tabpanel" aria-labelledby="tab-status">
+    <fieldset id="platform-view" disabled>
+      <div class="row spread">
+        <div>
+          <div class="row section-title"><h2>平台凭证</h2><span class="tag test">Cookie 自动续期 · 测试项</span></div>
+          <p class="muted">在各平台卡片中填写 Cookie，选择是否自动续期。刷新状态只读取本地记录，不验证登录。</p>
+        </div>
+        <div class="row"><span id="as-of" class="muted"></span><button class="maibot-button" id="reload-status"><svg class="refresh-icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新状态</button></div>
+      </div>
+      <p class="error" role="alert" hidden></p>
+      <p class="notice" id="save-note" role="status" hidden></p>
+      <div id="status-wait" class="empty" role="status">正在连接 MaiBot…</div>
+      <div id="status-content" hidden>
+        <div class="row priority"><strong>自动点歌顺序</strong><div id="order" class="row"></div><button id="edit-priority" class="plain">调整顺序<svg aria-hidden="true"><use href="#i-arrow"/></svg></button></div>
+        <div id="platforms" class="platform-grid"></div>
+      </div>
+    </fieldset>
+    <fieldset class="maibot-card" id="editor" aria-labelledby="editor-title" hidden>
+      <div class="row spread editor-title">
+        <div class="row">
+          <span class="cover" id="editor-cover"></span>
+          <div><h2 id="editor-title"></h2><p class="muted">已保存的凭证不会回显。</p></div>
+        </div>
+        <select class="maibot-select" id="edit-mode" aria-label="填写方式">
+          <option value="supplement">补充当前登录信息</option>
+          <option value="replace">更换登录凭证</option>
+        </select>
+      </div>
+      <div class="editor-body">
+        <div id="cookie-import">
+          <div class="row spread"><label for="cookie-line"><strong>快速填入</strong></label><span class="muted">仅在本页识别，也可直接填写下方字段</span></div>
+          <div class="row" id="import-row">
+            <input class="maibot-input" type="password" autocomplete="off" id="cookie-line" aria-label="整行 Cookie" placeholder="粘贴整行 Cookie（可选）" spellcheck="false">
+            <button type="button" class="maibot-button" id="parse-cookie">识别并填入</button>
+          </div>
+          <p class="sub" id="import-message" role="status" hidden></p>
+        </div>
+        <p class="muted" id="edit-help"></p>
+        <div class="editor-fields" id="login-fields"></div>
+        <div id="renewal-note" hidden>
+          <div class="row"><strong>自动续期</strong><span class="tag test">测试项</span></div>
+          <p class="sub" id="renewal-help"></p>
+        </div>
+        <details id="optional-fields" hidden>
+          <summary class="row">
+            <span id="options-title"></span><span class="tag test" id="options-test">测试项</span>
+            <span class="muted" id="options-caption"></span><svg aria-hidden="true"><use href="#i-arrow"/></svg>
+          </summary>
+          <div class="option-body">
+            <p class="muted" id="options-help"></p>
+            <div class="editor-fields" id="option-fields"></div>
+            <details id="extra-fields">
+              <summary class="row">高级登录参数（可选）<svg aria-hidden="true"><use href="#i-arrow"/></svg></summary>
+              <div class="editor-fields" id="qq-fields"></div>
+            </details>
+          </div>
+        </details>
+        <p id="editor-message" role="status" hidden></p>
+        <div id="editor-actions" class="row spread">
+          <span class="muted">保存到音乐插件配置，不改变自动点歌顺序。</span>
+          <div class="row">
+            <button type="button" class="maibot-button" id="cancel-edit">取消</button>
+            <button type="button" class="maibot-button maibot-button-primary" id="save-credentials">保存凭证</button>
+          </div>
+        </div>
+      </div>
+    </fieldset>
+  </section>
+  <section id="library" role="tabpanel" aria-labelledby="tab-library" hidden>
+    <fieldset>
+      <div class="row spread">
+        <div>
+          <div class="segmented" id="library-kind" role="group" aria-label="歌单类型">
+            <button data-kind="session" aria-pressed="true">会话歌单</button>
+            <button data-kind="collection" aria-pressed="false">独立歌单</button>
+          </div>
+        </div>
+        <div class="row inline-actions">
+          <button class="maibot-button" id="reload-library"><svg class="refresh-icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+          <button class="maibot-button maibot-button-primary" id="new-list"><svg aria-hidden="true"><use href="#i-plus"/></svg>新建歌单</button>
+        </div>
+      </div>
+      <p class="sub" id="library-help"></p>
+      <div id="library-create"></div>
+      <p class="notice" id="library-note" role="status" hidden></p>
+      <p class="error" role="alert" hidden></p>
+      <div class="library">
+        <section class="maibot-card" aria-label="选择歌单">
+          <div role="search" aria-label="筛选歌单" id="session-form">
+            <input class="maibot-input" type="search" maxlength="100" id="session-filter" placeholder="群名或私聊名称" aria-label="搜索歌单名称">
+            <button class="maibot-button" aria-label="搜索歌单"><svg aria-hidden="true"><use href="#i-search"/></svg></button>
+          </div>
+          <div id="sessions"></div>
+          <nav aria-label="会话翻页" id="session-pages" class="row spread pager"></nav>
+        </section>
+        <section class="maibot-card" aria-label="歌单曲目">
+          <div id="track-head" hidden>
+            <div class="row spread">
+              <div class="row"><h3 id="session-name"></h3><span class="tag" id="track-count"></span></div>
+              <button class="plain danger" id="delete-list"></button>
+            </div>
+            <div class="row spread" id="track-tools">
+              <div class="row inline-actions">
+                <button class="maibot-button maibot-button-primary" id="play-all"><svg aria-hidden="true"><use href="#i-play"/></svg>顺序播放</button>
+                <button class="maibot-button" id="add-song"><svg aria-hidden="true"><use href="#i-plus"/></svg>添加歌曲</button>
+              </div>
+              <div role="search" aria-label="筛选曲目" id="track-form">
+                <input class="maibot-input" type="search" maxlength="100" id="track-filter" placeholder="搜索曲目、歌手或专辑" aria-label="搜索歌单曲目">
+                <button class="maibot-button">搜索</button>
+              </div>
+            </div>
+          </div>
+          <div id="tracks" aria-live="polite"></div>
+          <nav aria-label="曲目翻页" id="track-pages" class="row spread pager"></nav>
+        </section>
+      </div>
+    </fieldset>
+  </section>
+  <section id="preview" role="tabpanel" aria-labelledby="tab-preview" hidden>
+    <fieldset class="maibot-card">
+      <h2>搜歌试听</h2>
+      <p class="sub">点击 ▶ 在当前浏览器听歌，点击 ＋ 加入歌单。不会向聊天发送消息。</p>
+      <div class="notice row spread" id="target-note" hidden>
+        <span id="target-text"></span><button id="clear-target">取消指定</button>
+      </div>
+      <div role="search" aria-label="搜歌预览" id="preview-form">
+        <select class="maibot-select" id="source" aria-label="搜索平台">
+          <option value="auto">按点歌优先级</option>
+          <option value="163">网易云音乐</option>
+          <option value="qq">QQ 音乐</option>
+          <option value="kugou">酷狗音乐</option>
+          <option value="bilibili">B 站</option>
+        </select>
+        <input class="maibot-input" type="search" id="keyword" aria-label="搜歌关键词" maxlength="100" placeholder="输入歌名或歌手" required>
+        <button class="maibot-button maibot-button-primary"><svg aria-hidden="true"><use href="#i-search"/></svg>搜歌</button>
+      </div>
+      <p class="error" role="alert" hidden></p>
+      <p class="notice row spread" id="added-note" role="status" hidden></p>
+      <div id="picker" hidden>
+        <div class="row spread">
+          <h3 id="picker-title"></h3>
+          <button class="maibot-button" id="back-results">返回搜索结果</button>
+        </div>
+        <div class="row spread" style="margin-top:14px">
+          <div class="segmented" id="picker-kind" role="group" aria-label="加入歌单类型">
+            <button data-kind="collection" aria-pressed="true">独立歌单</button>
+            <button data-kind="destinations" aria-pressed="false">群聊 / 私聊</button>
+          </div>
+          <div role="search" aria-label="筛选目标歌单" id="picker-form">
+            <input class="maibot-input" type="search" id="picker-filter" maxlength="100" aria-label="筛选目标" placeholder="搜索歌单">
+            <button class="maibot-button" aria-label="查找目标"><svg aria-hidden="true"><use href="#i-search"/></svg></button>
+          </div>
+          <button class="maibot-button" id="new-target">新建歌单</button>
+        </div>
+        <p class="sub" id="picker-help"></p>
+        <div id="picker-create"></div>
+        <div id="choices"></div>
+        <nav aria-label="选择目标歌单翻页" id="choice-pages" class="row spread pager"></nav>
+      </div>
+      <p class="muted" id="preview-note" role="status" hidden></p>
+      <div id="results" aria-live="polite"></div>
+    </fieldset>
+  </section>
+  <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+    <fieldset>
+      <div class="row spread">
+        <div>
+          <div class="row section-title"><h2>基础配置</h2><span id="settings-changes" role="status"></span></div>
+          <p class="muted">与插件配置页共用一份配置。保存时会一起提交各分组的改动。</p>
+        </div>
+        <div class="row inline-actions">
+          <button id="reload-settings" class="maibot-button"><svg class="refresh-icon" aria-hidden="true"><use href="#i-refresh"/></svg>重新读取</button>
+          <button id="save-settings" class="maibot-button maibot-button-primary" disabled>保存配置</button>
+        </div>
+      </div>
+      <div id="discard-settings" class="notice row spread" hidden>
+        <span>重新读取会丢弃所有未保存的改动，确定继续吗？</span>
+        <div class="row"><button id="keep-settings">继续编辑</button><button id="confirm-reload">放弃改动并读取</button></div>
+      </div>
+      <p class="error" role="alert" hidden></p>
+      <p id="settings-note" class="notice" role="status" hidden></p>
+      <div id="settings-content" hidden>
+        <div id="settings-groups" class="segmented" role="group" aria-label="配置分组">
+          <button data-kind="request" aria-pressed="true">点歌与发送</button>
+          <button data-kind="artists" aria-pressed="false">歌手偏好</button>
+          <button data-kind="cache" aria-pressed="false">缓存设置</button>
+        </div>
+        <fieldset class="settings-grid" data-group="request">
+          <div class="editor-body">
+            <section class="maibot-card">
+              <div><h3>自动点歌顺序</h3><p class="sub">未填写 Cookie 也能添加和排序。未指定平台时，搜索或播放失败会按顺序尝试后续平台。</p></div>
+              <ol id="priority-list" aria-label="自动点歌顺序"></ol>
+              <p id="priority-empty" class="notice">当前顺序为空，点歌时需指定平台。</p>
+              <div class="row" id="priority-add"></div>
+              <button class="plain" id="settings-login">管理 Cookie 和自动续期<svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+            </section>
+            <section class="maibot-card">
+              <h3>搜索与选歌</h3>
+              <div class="editor-fields">
+                <label>命令前缀<input class="maibot-input" name="command_prefix" placeholder="例如 / 或 #" autocomplete="off"></label>
+                <label>搜索结果数量<input class="maibot-input" name="search_limit" type="number" min="1" required></label>
+                <label class="wide">点歌排序策略
+                  <select class="maibot-select" name="search_sort_strategy">
+                    <option value="default">默认（仅使用歌手偏好）</option>
+                    <option value="original">原唱优先</option>
+                    <option value="album">已购专辑优先</option>
+                    <option value="original_album">原唱优先，同档按已购专辑</option>
+                  </select>
+                </label>
+              </div>
+              <label class="setting-switch"><span>自动播放第一首<small class="muted">直接发送排序后的第一首，跳过选歌。</small></span><input name="auto_select_first" type="checkbox" role="switch"></label>
+              <label class="setting-switch"><span>让 LLM 选歌<small class="muted">关闭自动播放第一首后生效。</small></span><input name="llm_select_song" type="checkbox" role="switch"></label>
+            </section>
+          </div>
+          <div class="editor-body">
+            <section class="maibot-card">
+              <h3>发送方式</h3>
+              <div class="editor-fields">
+                <label>歌曲发送方式<select class="maibot-select" name="play_mode"><option value="card">音乐卡片</option><option value="voice">语音</option><option value="file">音频文件</option></select></label>
+                <label>语音音频来源<select class="maibot-select" name="voice_source"><option value="local">本地缓存</option><option value="remote">远程音频地址</option></select></label>
+                <label class="wide">B 站发送方式
+                  <select class="maibot-select" name="bilibili_output_mode"><option value="inherit">跟随音乐设置</option><option value="voice">音频（语音）</option><option value="file">音频文件</option><option value="video">视频</option></select>
+                  <span class="sub">跟随卡片模式时发送原站链接。单独选择语音或视频时使用共享缓存。</span>
+                </label>
+              </div>
+              <p id="file-mode-note" class="notice" hidden>发送 MP3 或 M4A，无需共享目录。当前 MaiBot 内联上限为 <span id="host-file-limit"></span> MiB。超出时，支持分块上传的 SnowLuma 或 NapCat 会合并为一个文件发送。单曲仍受缓存容量和单文件上限限制。</p>
+            </section>
+            <section class="maibot-card">
+              <h3>自动解析</h3>
+              <label class="setting-switch">音乐链接<input name="auto_parse_url" type="checkbox" role="switch"></label>
+              <label class="setting-switch"><span>B 站视频链接<small class="muted">开启音乐链接解析后生效。</small></span><input name="auto_parse_bilibili_url" type="checkbox" role="switch"></label>
+              <label class="setting-switch">音乐卡片<input name="auto_parse_card" type="checkbox" role="switch"></label>
+            </section>
+          </div>
+        </fieldset>
+        <fieldset class="settings-grid" data-group="artists" hidden>
+          <section class="maibot-card">
+            <div><h3>偏好歌手</h3><p class="sub">其他排序条件相同时，优先展示和尝试播放这些歌手的歌曲。</p></div>
+            <div class="editor-fields"><label>歌手名单（每行一位）<textarea name="preferred_artists" class="maibot-input" rows="5" placeholder="输入完整歌手名"></textarea></label></div>
+            <label class="setting-switch"><span>歌手名模糊匹配<small class="muted">匹配简繁、标点和相近拼写。关闭后仍识别已配置的别名。</small></span><input name="fuzzy_artist_matching" type="checkbox" role="switch"></label>
+          </section>
+          <section class="maibot-card">
+            <div class="row spread">
+              <h3>歌手别名</h3>
+              <button class="maibot-button" id="add-alias"><svg aria-hidden="true"><use href="#i-plus"/></svg>添加别名组</button>
+            </div>
+            <p class="muted">将同一歌手的常用名、英文名或艺名放在同一组，用于偏好排序和换源匹配。</p>
+            <div id="alias-list"></div>
+            <p id="alias-empty" class="notice">还没有别名组。</p>
+          </section>
+        </fieldset>
+        <fieldset class="settings-grid" data-group="cache" hidden>
+          <section class="maibot-card">
+            <div><h3>共享缓存目录</h3><p class="sub">两端需指向同一个插件专用目录。使用 Docker 时请挂载同一共享卷，两端的路径可以不同。</p></div>
+            <div class="editor-fields">
+              <label class="wide">MaiBot 写入目录<input class="maibot-input" name="cache_storage_dir" maxlength="4000" spellcheck="false" required></label>
+              <label class="wide">NapCat 读取目录<input class="maibot-input" name="cache_napcat_dir" maxlength="4000" spellcheck="false" required></label>
+            </div>
+            <p class="notice">插件会自动清理过期或超出容量上限的缓存媒体。请勿与其他文件混用目录。</p>
+          </section>
+          <section class="maibot-card">
+            <h3>缓存与下载限制</h3>
+            <div class="editor-fields">
+              <label>容量上限（MB）<input class="maibot-input" type="number" name="cache_max_size_mb" min="1" required></label>
+              <label>单文件上限（MB）<input class="maibot-input" type="number" name="cache_max_file_size_mb" min="1" required></label>
+              <label>保留时长（小时）<input class="maibot-input" type="number" name="cache_expire_hours" min="1" required><span class="sub">从最后访问起计算。</span></label>
+              <label>清理间隔（小时）<input class="maibot-input" type="number" name="cache_cleanup_interval_hours" min="1" required></label>
+              <label>下载超时（秒）<input class="maibot-input" type="number" name="cache_download_timeout_seconds" min="1" required></label>
+            </div>
+          </section>
+        </fieldset>
+      </div>
+    </fieldset>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+const names = new Map([...$('source').options].map(option => [option.value, option.text]));
+const icons = { '163': 'disc', qq: 'note', kugou: 'headphones', bilibili: 'tv' };
+const modes = { card: '音乐卡片', voice: '语音', file: '音频文件', video: '视频', original_page: '原站链接' };
+const states = {
+  disabled: ['续期已关闭', ''], unconfigured: ['未配置', ''], incomplete: ['续期未配置', ''],
+  checking: ['检查中', 'running'], scheduled: ['待检查', 'running'], refreshed: ['已换发', 'positive'],
+  unchanged: ['未换发', ''], retry: ['等待重试', 'attention'], login_required: ['需重新登录', 'failure'],
+  stopped: ['未运行', 'attention'], error: ['续期异常', 'failure']
+};
+const shortDate = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const sessionPage = { query: '', page: 1 };
+const trackPage = { query: '', page: 1 };
+let selected = null;
+let libraryReady = false;
+
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  const use = document.createElementNS(ns, 'use');
+  use.setAttribute('href', '#i-' + name);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.append(use);
+  return svg;
+}
+function button(text, style, click) {
+  const el = node('button', style, text);
+  el.type = 'button';
+  el.addEventListener('click', click);
+  return el;
+}
+function empty(target, symbol, title, explanation = '') {
+  const box = node('div', 'empty');
+  box.append(icon(symbol), node('strong', '', title));
+  if (explanation) box.append(node('span', '', explanation));
+  target.replaceChildren(box);
+}
+function platformName(key) {
+  const label = node('span', 'platform-name', names.get(key) || key);
+  label.dataset.source = key;
+  return label;
+}
+function showError(panel, message) {
+  const error = $(panel).querySelector('.error');
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+// 按 WebUI 页面协议统一限流，用户操作和后台音频查询共享额度。
+const pending = new Set();
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const burst = 16; // 低于宿主文档中的 20 条突发上限。
+let tokens = burst;
+let refill = performance.now();
+async function request(name, args = {}, write = false) {
+  while (true) {
+    if (pending.size >= 2) {
+      await Promise.race(pending);
+      continue;
+    }
+    const now = performance.now();
+    tokens = Math.min(burst, tokens + (now - refill) / 500);
+    refill = now;
+    if (tokens >= 1) break;
+    await delay(Math.ceil((1 - tokens) * 500));
+  }
+  tokens -= 1;
+  const call = write ? maibot.action(name, args) : maibot.query(name, args);
+  const settled = call.then(() => {}, () => {});
+  pending.add(settled);
+  try { return await call; }
+  finally { pending.delete(settled); }
+}
+async function run(panel, task) {
+  const field = $(panel).querySelector('fieldset');
+  if (field.hasAttribute('aria-busy')) return;
+  field.disabled = true;
+  if (panel === 'preview') document.querySelectorAll('.platform-actions .plain').forEach(el => el.disabled = true);
+  field.setAttribute('aria-busy', 'true');
+  showError(panel, '');
+  try {
+    await task();
+  } catch (error) {
+    if (!error.message.includes('Action cancelled')) showError(panel, error.message || '操作失败，请重试。');
+  } finally {
+    field.disabled = false;
+    if (panel === 'preview') document.querySelectorAll('.platform-actions .plain').forEach(el => el.disabled = false);
+    field.removeAttribute('aria-busy');
+  }
+}
+let savingPanel = null;
+function activate(id) {
+  if (savingPanel && id !== savingPanel) return;
+  if (id !== 'status' && !$('editor').hidden) {
+    if ($('editor').disabled) return;
+    closeEditor();
+  }
+  if (id !== 'preview') setTarget(null);
+  for (const tab of tabs) {
+    const name = tab.getAttribute('aria-controls');
+    tab.setAttribute('aria-selected', String(id === name));
+    tab.tabIndex = id === name ? 0 : -1;
+    $(name).hidden = name !== id;
+  }
+  if (id === 'library' && !libraryReady) loadSessions(sessionPage.page, sessionPage.query, true);
+  if (id === 'settings' && !hasSettingsDraft()) loadSettings();
+}
+tabs.forEach((tab, i) => {
+  tab.onclick = () => activate(tab.getAttribute('aria-controls'));
+  tab.onkeydown = event => {
+    const indices = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 };
+    if (!Object.hasOwn(indices, event.key)) return;
+    event.preventDefault();
+    const next = tabs[(indices[event.key] + tabs.length) % tabs.length];
+    next.focus();
+    next.click();
+  };
+});
+
+function platformCard(platform) {
+  const card = node('article', 'maibot-card source');
+  card.dataset.source = platform.id;
+  const header = node('div', 'row spread');
+  const identity = node('div', 'row');
+  const cover = node('span', 'cover');
+  cover.append(icon(icons[platform.id]));
+  const text = node('div');
+  const guest = platform.id === 'bilibili' && !platform.configured;
+  const loginStatus = guest ? 'Cookie 选填' : platform.configured ? '登录凭证已填写' : '登录凭证未填全';
+  text.append(node('h3', '', names.get(platform.id)), node('div', 'muted', loginStatus));
+  identity.append(cover, text);
+  const [label, style] = states[platform.state];
+  header.append(identity, node('span', 'badge ' + style, guest && platform.state === 'unconfigured' ? '访客模式' : label));
+  const renewal = node('label', 'setting-switch', 'Cookie 自动续期');
+  const toggle = node('input');
+  toggle.type = 'checkbox';
+  toggle.setAttribute('role', 'switch');
+  toggle.setAttribute('aria-label', names.get(platform.id) + ' · Cookie 自动续期');
+  toggle.checked = platform.auto_refresh;
+  toggle.onchange = () => saveRenewal(platform, toggle);
+  renewal.append(toggle);
+  const details = node('dl');
+  for (const [key, title] of [['last_checked_at', '上次检查'], ['last_refreshed_at', '上次换发'], ['next_check_at', '下次检查']]) {
+    const line = node('div');
+    const value = platform[key] == null ? null : new Date(platform[key] * 1000);
+    const date = node('dd', '', value ? shortDate.format(value) : '—');
+    if (value) date.title = value.toLocaleString('zh-CN');
+    line.append(node('dt', '', title), date);
+    details.append(line);
+  }
+  const preview = button('在此平台搜歌', 'plain', () => {
+    setTarget(null);
+    $('source').value = platform.id;
+    resetPreview();
+    activate('preview');
+    $('keyword').focus();
+  });
+  preview.setAttribute('aria-label', '在' + names.get(platform.id) + '搜歌');
+  preview.disabled = $('preview').querySelector('fieldset').disabled;
+  preview.append(icon('arrow'));
+  const edit = button(platform.configured ? '更新 Cookie' : '填写 Cookie', 'maibot-button', () => openEditor(platform));
+  edit.setAttribute('aria-label', names.get(platform.id) + ' · ' + edit.textContent);
+  const actions = node('div', 'row spread platform-actions');
+  actions.append(edit, preview);
+  const message = node('p', '', platform.message);
+  if (platform.state === 'incomplete') {
+    message.textContent = '仅点歌无需补填。';
+    message.append(button('补充续期凭证', 'plain', () => openEditor(platform, 'supplement')));
+  }
+  card.append(header, renewal, message, details, actions);
+  return card;
+}
+let revision;
+let previewRevision;
+function observeConfig(version) {
+  if (previewRevision && previewRevision !== version) {
+    resetPreview();
+    if (playing) stopPlaying();
+  }
+  previewRevision = version;
+}
+function statusNote(note = '') {
+  $('save-note').hidden = !note;
+  $('save-note').textContent = note;
+}
+async function refreshStatus() {
+  $('status-wait').hidden = !$('status-content').hidden;
+  $('status-wait').textContent = '正在读取平台状态…';
+  try {
+    const result = await request('status');
+    observeConfig(result.revision);
+    revision = result.revision;
+    if (hasSettingsDraft() && !settingsSnapshot.awaitingReload && revision !== settingsSnapshot.revision) {
+      settingsNote('插件配置已变化。未保存的改动已保留，请核对后重新读取。');
+    }
+    $('order').replaceChildren();
+    if (!result.priority.length) {
+      $('order').append(node('span', 'muted', '尚未设置优先级。可在搜歌试听中指定平台。'));
+    }
+    for (const key of result.priority) {
+      if ($('order').childElementCount) $('order').append(icon('arrow'));
+      $('order').append(platformName(key));
+    }
+    $('platforms').replaceChildren(...result.platforms.map(platformCard));
+    $('as-of').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hourCycle: 'h23' });
+    $('status-content').hidden = false;
+  } finally {
+    $('status-wait').hidden = true;
+  }
+}
+function loadStatus(note = '') {
+  run('status', () => {
+    statusNote(note);
+    return refreshStatus();
+  });
+}
+$('reload-status').onclick = () => loadStatus();
+
+function saveRenewal(platform, toggle) {
+  const key = (platform.id === '163' ? 'netease' : platform.id) + '_auto_refresh';
+  const payload = { revision, fields: { [key]: toggle.checked } };
+  const name = names.get(platform.id);
+  run('status', async () => {
+    savingPanel = 'status';
+    statusNote(name + ' · 正在等待确认和保存…');
+    let result;
+    try {
+      result = await request('save_settings', payload, true);
+    } catch (error) {
+      statusNote(error.message.includes('Action cancelled') ? '已取消保存。' : '未能确认保存结果，请刷新平台状态并核对。');
+      return;
+    } finally {
+      if (!result?.applied) toggle.checked = platform.auto_refresh;
+      savingPanel = null;
+    }
+    if (!result.saved) {
+      statusNote();
+      showError('status', result.message);
+      return;
+    }
+    // 只有本次单独改开关且已确认加载，才可沿用同一版本的基础配置草稿。
+    if (result.applied && settingsSnapshot?.revision === payload.revision && !settingsSnapshot.awaitingReload) {
+      settingsSnapshot.revision = result.revision;
+    }
+    const action = toggle.checked ? '已开启' : '已关闭';
+    statusNote(name + ' · ' + (result.applied ? action + ' Cookie 自动续期。' : result.message));
+    try { await refreshStatus(); }
+    catch { showError('status', '读取最新状态失败，请刷新平台状态。'); }
+  });
+}
+
+// 配置草稿只保存在当前页面，版本与凭证编辑器独立，刷新平台状态不能更新草稿的保存依据。
+const settingInputs = [...$('settings-content').querySelectorAll('[name]')];
+let settingsSnapshot = null;
+function settingsNote(message = '') {
+  $('settings-note').textContent = message;
+  $('settings-note').hidden = !message;
+}
+function showSettingsGroup(group) {
+  switchSegment('settings-groups', group);
+  for (const el of $('settings-content').querySelectorAll('[data-group]')) el.hidden = el.dataset.group !== group;
+}
+for (const el of $('settings-groups').children) el.onclick = () => showSettingsGroup(el.dataset.kind);
+$('edit-priority').onclick = () => {
+  showSettingsGroup('request');
+  activate('settings');
+};
+$('settings-login').onclick = () => activate('status');
+
+function renderPriority(order, available) {
+  const list = $('priority-list');
+  const add = $('priority-add');
+  list.replaceChildren();
+  add.replaceChildren();
+  function update(next) {
+    renderPriority(next, available);
+    settingsChanged();
+  }
+  order.forEach((key, index) => {
+    const item = node('li', 'row');
+    item.dataset.platform = key;
+    function move(offset) {
+      const next = order.slice();
+      next.splice(index, 1);
+      next.splice(index + offset, 0, key);
+      update(next);
+    }
+    const up = iconButton('arrow', '上移' + names.get(key), 'up', () => move(-1));
+    const down = iconButton('arrow', '下移' + names.get(key), 'down', () => move(1));
+    up.disabled = index === 0;
+    down.disabled = index === order.length - 1;
+    const remove = iconButton('close', '移除' + names.get(key), 'danger', () => update(order.filter(id => id !== key)));
+    item.append(platformName(key), up, down, remove);
+    list.append(item);
+  });
+  for (const key of available) {
+    if (order.includes(key)) continue;
+    const append = button(names.get(key), 'maibot-button', () => update([...order, key]));
+    append.prepend(icon('plus'));
+    append.setAttribute('aria-label', '添加' + names.get(key));
+    add.append(append);
+  }
+  add.hidden = !add.childElementCount;
+  list.hidden = !order.length;
+  $('priority-empty').hidden = !!order.length;
+}
+function addAliasRow(name = '', aliases = []) {
+  const row = node('div', 'alias-row');
+  const primary = node('label', '', '歌手主名');
+  const input = node('input', 'maibot-input');
+  input.maxLength = 4000;
+  input.value = name;
+  primary.append(input);
+  const alternatives = node('label', '', '别名（每行一个）');
+  const area = node('textarea', 'maibot-input');
+  area.rows = 2;
+  area.value = aliases.join('\n');
+  alternatives.append(area);
+  row.append(primary, alternatives, iconButton('trash', '移除别名组', 'danger', () => {
+    row.remove();
+    settingsChanged();
+  }));
+  $('alias-list').append(row);
+  return input;
+}
+$('add-alias').onclick = () => {
+  const input = addAliasRow();
+  settingsChanged();
+  input.focus();
+};
+function artistLines(area) {
+  return area.value.split('\n').map(line => line.trim()).filter(Boolean);
+}
+function readSettings() {
+  const fields = {
+    platform_priority: [...$('priority-list').children].map(item => item.dataset.platform),
+    artist_aliases: [...$('alias-list').children].map(row => ({
+      name: row.querySelector('input').value.trim(),
+      aliases: artistLines(row.querySelector('textarea'))
+    }))
+  };
+  for (const el of settingInputs) {
+    if (el.type === 'checkbox') fields[el.name] = el.checked;
+    else if (el.type === 'number') fields[el.name] = el.valueAsNumber;
+    else if (el.name === 'preferred_artists') fields[el.name] = artistLines(el);
+    else fields[el.name] = el.value;
+  }
+  return fields;
+}
+function settingsChanges() {
+  if (!settingsSnapshot) return {};
+  return Object.fromEntries(Object.entries(readSettings()).filter(([key, value]) =>
+    JSON.stringify(value) !== JSON.stringify(settingsSnapshot.fields[key])
+  ));
+}
+function hasSettingsDraft() {
+  return !!Object.keys(settingsChanges()).length;
+}
+function settingsChanged() {
+  const count = Object.keys(settingsChanges()).length;
+  for (const group of $('settings-content').querySelectorAll('fieldset')) group.disabled = settingsSnapshot.awaitingReload;
+  $('save-settings').disabled = !count || settingsSnapshot.awaitingReload;
+  $('settings-changes').textContent = settingsSnapshot.awaitingReload ? '待核对' : count ? count + ' 项未保存' : '';
+  $('discard-settings').hidden = true;
+  $('alias-empty').hidden = !!$('alias-list').childElementCount;
+  $('alias-list').hidden = !$('alias-empty').hidden;
+  const controls = $('settings').querySelector('fieldset').elements;
+  controls.voice_source.disabled = controls.play_mode.value !== 'voice';
+  $('file-mode-note').hidden = controls.play_mode.value !== 'file' && controls.bilibili_output_mode.value !== 'file';
+  controls.llm_select_song.disabled = controls.auto_select_first.checked;
+  controls.auto_parse_bilibili_url.disabled = !controls.auto_parse_url.checked;
+  showError('settings', '');
+  if (!settingsSnapshot.awaitingReload) settingsNote();
+}
+$('settings-content').oninput = settingsChanged;
+async function renderSettings() {
+  const { revision: version, fields, available_platforms, host_attachment_limit_mib } = await request('settings');
+  if (settingsSnapshot?.awaitingReload && settingsSnapshot.revision === version) {
+    settingsNote('基础配置已保存，仍在等待热更新。请稍后重新读取，若仍未生效请重载插件。');
+    return;
+  }
+  observeConfig(version);
+  $('host-file-limit').textContent = host_attachment_limit_mib;
+  renderPriority(fields.platform_priority, available_platforms);
+  $('alias-list').replaceChildren();
+  for (const item of fields.artist_aliases) addAliasRow(item.name, item.aliases);
+  for (const el of settingInputs) {
+    if (el.type === 'checkbox') el.checked = fields[el.name];
+    else if (el.name === 'preferred_artists') el.value = fields[el.name].join('\n');
+    else el.value = fields[el.name];
+  }
+  settingsSnapshot = { revision: version, fields: readSettings(), awaitingReload: false };
+  $('settings-content').hidden = false;
+  settingsChanged();
+  if (revision !== version && !editing) loadStatus();
+}
+function loadSettings() {
+  run('settings', async () => {
+    $('discard-settings').hidden = true;
+    settingsNote('正在读取基础配置…');
+    try {
+      await renderSettings();
+    } catch {
+      settingsNote();
+      throw new Error('无法读取基础配置，请稍后重试。');
+    }
+  });
+}
+$('reload-settings').onclick = () => {
+  if (hasSettingsDraft()) $('discard-settings').hidden = false;
+  else loadSettings();
+};
+$('keep-settings').onclick = () => { $('discard-settings').hidden = true; };
+$('confirm-reload').onclick = loadSettings;
+
+function validSettings(fields) {
+  function invalid(el, message) {
+    showSettingsGroup(el.closest('[data-group]').dataset.group);
+    showError('settings', message);
+    el.focus();
+    return false;
+  }
+  function validNames(names) {
+    return names.length <= 1000 && names.every(name => [...name].length <= 4000);
+  }
+  for (const el of settingInputs) {
+    if (!Object.hasOwn(fields, el.name)) continue;
+    if (el.name === 'command_prefix' && !/^\S$/u.test(el.value)) {
+      return invalid(el, '命令前缀请填写一个非空白字符，例如 / 或 #。');
+    }
+    if (el.type === 'number' && (!Number.isSafeInteger(el.valueAsNumber) || el.valueAsNumber < 1)) {
+      return invalid(el, '搜索数量和缓存参数需要填写正整数。');
+    }
+    if (el.required && !el.value.trim()) return invalid(el, '请填写缓存目录。');
+    if (el.name === 'preferred_artists' && !validNames(fields[el.name])) {
+      return invalid(el, '最多可填 1000 位偏好歌手，每个名字最多 4000 个字符。');
+    }
+  }
+  if (fields.artist_aliases) {
+    if (fields.artist_aliases.length > 1000) return invalid($('add-alias'), '最多可填 1000 组歌手别名。');
+    for (const row of $('alias-list').children) {
+      const primary = row.querySelector('input');
+      const aliases = row.querySelector('textarea');
+      if (!primary.value.trim()) return invalid(primary, '请为每组别名填写歌手主名。');
+      const names = artistLines(aliases);
+      if (!names.length) return invalid(aliases, '请至少填写一个不同的别名，或移除这一组。');
+      if (!validNames(names)) return invalid(aliases, '每组最多可填 1000 个别名，每个名字最多 4000 个字符。');
+    }
+  }
+  return true;
+}
+$('save-settings').onclick = () => {
+  const fields = settingsChanges();
+  if (!Object.keys(fields).length || !validSettings(fields)) return;
+  const payload = { revision: settingsSnapshot.revision, fields };
+  if (new TextEncoder().encode(JSON.stringify(payload)).length > 65536) {
+    showError('settings', '本次修改超过 64 KiB，请缩短名单或分批保存不同配置项。');
+    return;
+  }
+  run('settings', async () => {
+    savingPanel = 'settings';
+    $('discard-settings').hidden = true;
+    settingsNote('正在等待确认和保存…');
+    try {
+      const result = await request('save_settings', payload, true);
+      if (!result.saved) {
+        settingsNote();
+        showError('settings', result.message);
+        return;
+      }
+      // 已落盘的值不再是未保存的草稿。等待重载期间保留表单供核对。
+      settingsSnapshot.fields = readSettings();
+      settingsSnapshot.awaitingReload = !result.applied;
+      settingsChanged();
+      if (!result.applied) loadStatus();
+      else {
+        try { await renderSettings(); }
+        catch {
+          settingsSnapshot.awaitingReload = true;
+          settingsChanged();
+          loadStatus();
+          settingsNote('配置已保存，但读取最新值失败。请重新读取。');
+          return;
+        }
+      }
+      settingsNote(result.message);
+    } catch (error) {
+      settingsNote();
+      showError('settings', error.message.includes('Action cancelled') ? '已取消保存。' : '未能确认保存结果，请重新读取配置并核对。');
+    } finally {
+      savingPanel = null;
+    }
+  });
+};
+
+// 每项按配置键、页面标签、Cookie 名和说明排列。只从整行 Cookie 识别声明了 Cookie 名的字段。
+const credentials = {
+  '163': {
+    login: [['MUSIC_U', '登录凭证 MUSIC_U', 'MUSIC_U']],
+    optionalLogin: [['csrf_token', '请求校验令牌 __csrf', '__csrf', '取自同一份 Cookie，用于校验播放和续期请求。']],
+    renewal: '使用 MUSIC_U 尝试续期，无需额外的刷新令牌。扫码登录可能需要手动更新 Cookie。'
+  },
+  qq: {
+    login: [['uin', '登录账号 uin', 'uin'], ['qqmusic_key', '登录凭证 qqmusic_key', 'qqmusic_key']],
+    options: [['refresh_key', '刷新密钥 refresh_key'], ['refresh_token', '刷新令牌 refresh_token']],
+    more: [['openid', 'openid'], ['unionid', 'unionid'], ['access_token', 'access_token'],
+           ['login_type', '登录类型 loginType'], ['expired_at', '到期值 expired_at']],
+    origin: '请从同一次登录响应中复制，普通 Cookie 通常不含这两项。'
+  },
+  kugou: {
+    login: [['KuGoo', '登录凭证 KuGoo', 'KuGoo', '保留原始编码，不要解码。']],
+    options: [['kg_mid', 'kg_mid', 'kg_mid'], ['kg_dfid', 'kg_dfid', 'kg_dfid']],
+    help: '设备标识取自同一浏览器，没有就留空。'
+  },
+  bilibili: {
+    login: [['sessdata', '登录凭证 SESSDATA', 'SESSDATA', '只播放公开投稿可跳过 Cookie 配置。播放充电专属投稿需使用有观看权限的账号。']],
+    options: [['bili_jct', '请求校验令牌 bili_jct', 'bili_jct'], ['ac_time_value', '刷新令牌 ac_time_value'],
+              ['dedeuserid', '账号 ID DedeUserID', 'DedeUserID']],
+    origin: '请从浏览器开发者工具的「本地存储 → https://www.bilibili.com」单独复制 ac_time_value。'
+  }
+};
+let editing = null;
+function editorMessage(message, error = false, box = $('editor-message')) {
+  for (const id of ['import-message', 'editor-message']) $(id).hidden = true;
+  box.textContent = message;
+  box.hidden = !message;
+  box.className = error ? 'error' : 'muted';
+}
+function clearInputs() {
+  $('cookie-line').value = '';
+  for (const id of ['login-fields', 'option-fields', 'qq-fields']) $(id).replaceChildren();
+  $('optional-fields').open = false;
+  $('extra-fields').open = false;
+  editorMessage('');
+}
+function credentialField([key, title, , hint], required = false) {
+  const label = node('label');
+  const caption = node('span', 'row field-title', title);
+  const supplement = $('edit-mode').value === 'supplement';
+  const forRenewal = editing.renewal_fields.includes(key);
+  const note = required ? (key === 'sessdata' ? '登录时必填' : '必填') : forRenewal ? '续期需要' : '选填';
+  caption.append(node('small', required ? 'required' : '', note));
+  const input = node('input', 'maibot-input');
+  input.type = 'password';
+  input.dataset.key = key;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.required = required;
+  input.placeholder = supplement ? '留空保留原值' : required || forRenewal ? '填写原始值' : '可留空';
+  if (['uin', 'dedeuserid', 'login_type', 'expired_at'].includes(key)) input.inputMode = 'numeric';
+  label.append(caption, input);
+  if (hint) label.append(node('span', 'sub', hint));
+  return label;
+}
+function renderEditor() {
+  clearInputs();
+  const source = credentials[editing.id];
+  const replace = $('edit-mode').value === 'replace';
+  $('edit-help').textContent = !replace
+    ? '仅补充同一次登录的信息，已换发的凭证会保留。换了账号或重新登录后，请选择「更换登录凭证」。'
+    : editing.configured
+      ? '更换登录后，只保留本次填写的凭证。未填写的旧字段会被清除。'
+      : '只在可信的 MaiBot 页面填写凭证，不要将 Cookie 发到聊天里。';
+  $('cookie-import').hidden = !replace;
+  const login = $('login-fields');
+  if (replace) login.append(...source.login.map(item => credentialField(item, true)));
+  for (const item of source.optionalLogin || []) login.append(credentialField(item));
+  login.hidden = !login.childElementCount;
+
+  const disabled = !editing.auto_refresh;
+  $('renewal-note').hidden = !source.renewal;
+  if (source.renewal) $('renewal-help').textContent = disabled
+    ? '自动续期已关闭。可在平台卡片中开启，使用 MUSIC_U 尝试续期，无需额外的刷新令牌。'
+    : source.renewal;
+  $('optional-fields').hidden = !source.options;
+  if (!source.options) return;
+  const device = editing.id === 'kugou';
+  $('optional-fields').open = !replace;
+  $('options-title').textContent = device ? '设备信息' : '自动续期';
+  $('options-test').hidden = device;
+  $('options-caption').textContent = device ? '选填' : disabled ? '已关闭，可在平台卡片中开启' : '仅点歌可跳过';
+  const help = device ? source.help : '续期需要同一次登录的 ' + editing.renewal_fields.join(' 和 ') + '。';
+  const instruction = !replace && editing.state === 'incomplete' ? editing.message : help;
+  $('options-help').textContent = instruction + (source.origin || '');
+  $('option-fields').append(...source.options.map(item => credentialField(item)));
+  $('extra-fields').hidden = !source.more;
+  if (source.more) $('qq-fields').append(...source.more.map(item => credentialField(item)));
+}
+function openEditor(platform, mode = 'replace') {
+  editing = { ...platform, revision };
+  $('editor-title').textContent = names.get(platform.id) + ' · ' + (platform.configured ? '更新 Cookie' : '填写 Cookie');
+  $('editor-cover').dataset.source = platform.id;
+  $('editor-cover').replaceChildren(icon(icons[platform.id]));
+  $('edit-mode').hidden = !platform.configured;
+  $('edit-mode').value = mode;
+  renderEditor();
+  $('platform-view').hidden = true;
+  $('editor').hidden = false;
+  $('editor-title').tabIndex = -1;
+  $('editor-title').focus();
+}
+function closeEditor() {
+  clearInputs();
+  $('editor').hidden = true;
+  $('platform-view').hidden = false;
+  editing = null;
+}
+$('edit-mode').onchange = renderEditor;
+$('cancel-edit').onclick = closeEditor;
+$('editor').onkeydown = event => {
+  if (event.key === 'Escape' && !$('editor').disabled) closeEditor();
+};
+window.addEventListener('pagehide', closeEditor);
+
+function fillCookieLine() {
+  const line = $('cookie-line').value.trim().replace(/^Cookie:\s*/i, '');
+  const notice = $('import-message');
+  const source = credentials[editing.id];
+  const fields = [...source.login, ...(source.optionalLogin || []), ...(source.options || [])];
+  const allowed = new Map(fields.filter(item => item[2]).map(([key, , name]) => [name, key]));
+  const values = new Map();
+  for (const part of line.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 1) continue;
+    const key = allowed.get(part.slice(0, eq).trim());
+    if (!key) continue;
+    if (values.has(key)) {
+      editorMessage('同一字段出现多次，请检查 Cookie 来源，或清空整行后分项填写。', true, notice);
+      return false;
+    }
+    values.set(key, part.slice(eq + 1).trim());
+  }
+  if (source.login.some(([key]) => !values.get(key))) {
+    editorMessage('这行 Cookie 缺少必填字段，请核对平台，或清空整行后逐项填写。', true, notice);
+    return false;
+  }
+  // 更换整行时不沿用上一次输入的续期令牌。
+  $('cookie-line').value = '';
+  for (const input of $('editor').querySelectorAll('[data-key]')) input.value = values.get(input.dataset.key) || '';
+  $('optional-fields').open = source.options?.some(([key]) => values.has(key)) ?? false;
+  $('extra-fields').open = false;
+  editorMessage('已识别 ' + values.size + ' 项，请核对后点击「保存凭证」。', false, notice);
+  return true;
+}
+$('parse-cookie').onclick = fillCookieLine;
+$('cookie-line').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing) fillCookieLine();
+};
+$('save-credentials').onclick = async () => {
+  if ($('cookie-line').value) {
+    fillCookieLine();
+    $('import-message').scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  const fields = {};
+  for (const input of $('editor').querySelectorAll('[data-key]')) {
+    const key = input.dataset.key;
+    const value = input.value.trim();
+    if (!value && !input.required) continue;
+    const limit = { uin: 32, dedeuserid: 32, login_type: 3, expired_at: 19 }[key] || 8192;
+    if (!value || value.length > limit || /[^\x21-\x7e]|[;,"\\]/.test(value)) {
+      for (const section of $('editor').querySelectorAll('details')) {
+        if (section.contains(input)) section.open = true;
+      }
+      editorMessage('请检查 ' + key + '，填写单个字段的原始值。', true);
+      input.focus();
+      return;
+    }
+    fields[key] = value;
+  }
+  if (!Object.keys(fields).length) {
+    editorMessage('请至少补充一个字段。', true);
+    return;
+  }
+  $('editor').disabled = true;
+  editorMessage('正在等待确认和保存…');
+  try {
+    const result = await request('save_credentials', { platform: editing.id, mode: $('edit-mode').value, fields, revision: editing.revision }, true);
+    if (!result.saved) {
+      editorMessage(result.message, true);
+      return;
+    }
+    const name = names.get(editing.id);
+    closeEditor();
+    loadStatus(name + ' · ' + result.message);
+  } catch (error) {
+    // 宿主的原始请求错误可能包含提交内容，不直接输出。
+    editorMessage(error.message.includes('Action cancelled') ? '已取消保存。' : '未能确认保存结果，请刷新平台状态或检查插件配置。', true);
+  } finally {
+    $('editor').disabled = false;
+  }
+};
+
+
+// 音频只通过宿主桥接分段传输，iframe 的媒体策略允许本页生成的 Blob。
+const audio = $('audio');
+let playing = null;
+function songSource(song, list) {
+  return song.ref ? { ref: song.ref } : { kind: list.kind, playlist_id: list.playlist_id, number: song.number };
+}
+function updatePlayIcons() {
+  for (const el of document.querySelectorAll('.listen')) {
+    el.setAttribute('aria-current', String(el.dataset.sourceKey === playing?.key));
+  }
+}
+function releaseTicket(job) {
+  if (!job?.ticket) return;
+  // 页面卸载时宿主可能已关闭通道，插件也会主动回收闲置任务。
+  request('stop', { ticket: job.ticket }, true).catch(() => {});
+  job.ticket = null;
+}
+function stopPlaying() {
+  const job = playing;
+  playing = null;
+  audio.onended = audio.onerror = audio.onplaying = null;
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  if (job?.url) URL.revokeObjectURL(job.url);
+  releaseTicket(job);
+  audio.hidden = $('player').hidden = true;
+  updatePlayIcons();
+}
+function playerStatus(message, error = false) {
+  $('now-state').textContent = message;
+  $('now-state').className = error ? 'danger' : 'muted';
+}
+async function playSong(song, list = null, queue = null) {
+  stopPlaying();
+  const source = songSource(song, list);
+  const job = playing = { key: JSON.stringify(source), queue };
+  $('player').hidden = false;
+  $('next').hidden = !queue || (!queue.rest.length && queue.page >= queue.pages);
+  $('next').disabled = false;
+  $('now-title').textContent = song.title + (song.artists ? ' · ' + song.artists : '');
+  playerStatus('正在获取' + names.get(song.platform) + '音频…');
+  updatePlayIcons();
+  $('player').scrollIntoView({ block: 'nearest' });
+  try {
+    const start = await request('listen', source, true);
+    job.ticket = start.ticket;
+    if (playing !== job) return;
+    if (start.error || !job.ticket) return playerStatus(start.error || '无法开始播放。', true);
+    let offset = 0, total = 0, mime;
+    const parts = [];
+    while (playing === job) {
+      const part = await request('audio', { ticket: job.ticket, offset });
+      if (playing !== job) return;
+      if (part.error) return playerStatus(part.error, true);
+      if (part.pending) {
+        await delay(750);
+        continue;
+      }
+      if (!offset) {
+        mime = part.mime;
+        total = part.total;
+      }
+      if (!['audio/mpeg', 'audio/mp4'].includes(mime) || mime !== part.mime ||
+          !Number.isSafeInteger(total) || total !== part.total || total <= 0 || total > 52428800) {
+        return playerStatus('音频格式或长度无效。', true);
+      }
+      const raw = atob(part.data);
+      if (!raw.length || offset + raw.length > total) return playerStatus('音频分段无效，请重新播放。', true);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      parts.push(bytes);
+      offset += bytes.length;
+      if (offset === total) break;
+      playerStatus('正在载入音频 · ' + Math.floor(offset / total * 100) + '%');
+    }
+    if (playing !== job) return;
+    releaseTicket(job);
+    job.url = URL.createObjectURL(new Blob(parts, { type: mime }));
+    audio.src = job.url;
+    audio.hidden = false;
+    audio.onplaying = () => playerStatus(names.get(song.platform) + (queue ? ' · ' + queue.name + ' · 顺序播放' : ' · 单曲播放'));
+    audio.onerror = () => playerStatus('当前浏览器无法解码此音频，请换一首或换用其他浏览器。', true);
+    audio.onended = () => {
+      if (!$('next').hidden) playNext();
+      else playerStatus('播放完毕');
+    };
+    try {
+      await audio.play();
+    } catch (error) {
+      if (playing === job) playerStatus(error.name === 'NotAllowedError' ? '音频已就绪，点击播放器中的播放键继续。' : '浏览器无法播放此音频。', true);
+    }
+  } catch {
+    if (playing === job) playerStatus('读取音频失败，请重新播放。', true);
+  } finally {
+    releaseTicket(job);
+  }
+}
+async function playNext() {
+  const job = playing;
+  const queue = job?.queue;
+  if (!queue || $('next').disabled) return;
+  $('next').disabled = true;
+  try {
+    if (!queue.rest.length && queue.page < queue.pages) {
+      const result = await request('tracks', { ...queue.list, query: queue.query, page: queue.page + 1 });
+      if (playing !== job) return;
+      if (result.error || result.count !== queue.count || result.last_number !== queue.last_number) {
+        playerStatus(result.error || '歌单已变化，请刷新后重新播放。', true);
+        return;
+      }
+      queue.page = result.page;
+      queue.rest = result.items;
+    }
+    if (queue.rest.length) playSong(queue.rest.shift(), queue.list, queue);
+  } catch {
+    if (playing === job) playerStatus('无法读取下一首，请重试。', true);
+  } finally {
+    if (playing === job) $('next').disabled = false;
+  }
+}
+$('next').onclick = playNext;
+$('stop').onclick = stopPlaying;
+window.addEventListener('pagehide', stopPlaying);
+function iconButton(symbol, label, style, click) {
+  const el = button('', 'icon-button ' + style, click);
+  el.setAttribute('aria-label', label);
+  el.title = label;
+  el.append(icon(symbol));
+  return el;
+}
+
+function songTable(items, preview) {
+  const table = node('table', 'maibot-table songs');
+  const headings = table.createTHead().insertRow();
+  const fields = [['', '编号'], ['', '曲目 / 歌手'], ['album', '专辑'], ['origin', '平台']];
+  if (preview) fields.push(['mode', '预计发送']);
+  fields.push(['operations', '操作']);
+  for (const [style, name] of fields) {
+    const th = node('th', style, name);
+    th.scope = 'col';
+    headings.append(th);
+  }
+  const body = table.createTBody();
+  items.forEach((song, i) => {
+    const row = body.insertRow();
+    row.insertCell().textContent = preview ? String(i + 1).padStart(2, '0') : '#' + song.number;
+    const title = row.insertCell();
+    title.append(node('strong', '', song.title));
+    const credits = node('div', 'sub', song.artists || '—');
+    if (song.album) credits.append(node('span', 'compact-album', ' · ' + song.album));
+    title.append(credits);
+    row.append(node('td', 'album', song.album || '—'));
+    const meta = node('div', 'compact-info');
+    meta.append(platformName(song.platform));
+    const origin = node('td', 'origin');
+    origin.append(platformName(song.platform));
+    row.append(origin);
+    if (preview) {
+      const mode = node('td', 'mode');
+      mode.append(node('span', 'tag', modes[song.mode]));
+      row.append(mode);
+      meta.append(node('span', 'tag', modes[song.mode]));
+    }
+    title.append(meta);
+    const list = preview ? null : currentList();
+    const controls = node('div', 'row controls');
+    const play = iconButton('play', '播放「' + song.title + '」', 'listen', () => playSong(song, list));
+    play.dataset.sourceKey = JSON.stringify(songSource(song, list));
+    play.setAttribute('aria-current', String(playing?.key === play.dataset.sourceKey));
+    const action = preview
+      ? iconButton('plus', '将「' + song.title + '」加入歌单', 'add-track', () => chooseTarget(song))
+      : iconButton('trash', '移除「' + song.title + '」', 'danger remove-track', () => removeSong(list, song));
+    controls.append(play, action);
+    row.insertCell().append(controls);
+  });
+  return table;
+}
+
+function pager(target, result, unit, load) {
+  target.replaceChildren();
+  if (!result.total) return;
+  target.append(node('span', '', '共 ' + result.total + ' ' + unit));
+  if (result.pages <= 1) return;
+  const controls = node('div', 'row');
+  const previous = button('上一页', 'maibot-button', () => load(result.page - 1));
+  const next = button('下一页', 'maibot-button', () => load(result.page + 1));
+  previous.disabled = result.page <= 1;
+  next.disabled = result.page >= result.pages;
+  controls.append(previous, node('span', '', result.page + ' / ' + result.pages), next);
+  target.append(controls);
+}
+let libraryKind = 'session';
+let addTarget = null;
+let pickedSong = null;
+let pickerKind = 'collection';
+
+function currentList() {
+  return { kind: libraryKind, playlist_id: selected.id };
+}
+function switchSegment(id, kind) {
+  for (const el of $(id).children) el.setAttribute('aria-pressed', String(el.dataset.kind === kind));
+}
+function libraryNotice(message = '') {
+  $('library-note').textContent = message;
+  $('library-note').hidden = !message;
+}
+function setTarget(target) {
+  addTarget = target;
+  $('target-note').hidden = !target;
+  $('target-text').textContent = target ? '点击歌曲旁的 ＋ 直接加入「' + target.name + '」' : '';
+}
+function clearTracks() {
+  selected = null;
+  trackPage.query = $('track-filter').value = '';
+  trackPage.page = 1;
+  $('track-head').hidden = true;
+  $('track-pages').replaceChildren();
+  empty($('tracks'), 'list', '选择一张歌单', libraryKind === 'collection' ? '可新建独立歌单，再搜索并添加歌曲。' : '在「搜歌试听」中给群聊或私聊加入第一首歌，即可建单。');
+}
+async function renderTracks(page, keyword) {
+  $('track-head').hidden = true;
+  $('track-pages').replaceChildren();
+  empty($('tracks'), 'list', '正在读取曲目…');
+  const list = currentList();
+  try {
+    const result = await request('tracks', { ...list, query: keyword, page });
+    if (result.error) throw new Error(result.error);
+    trackPage.page = result.page;
+    trackPage.query = $('track-filter').value = keyword;
+    $('track-head').hidden = false;
+    $('session-name').textContent = selected.name;
+    selected.count = result.count;
+    $('track-count').textContent = result.count + ' 首';
+    $('play-all').disabled = !result.total;
+    $('play-all').title = keyword ? '从第一首匹配的歌曲开始顺序播放' : '从第一首开始顺序播放';
+    $('play-all').onclick = () => run('library', async () => {
+      const first = await request('tracks', { ...list, query: keyword, page: 1 });
+      if (first.error || !first.items.length) throw new Error(first.error || '当前没有可播放的曲目。');
+      const [song, ...rest] = first.items;
+      playSong(song, list, {
+        list, rest, name: selected.name, query: keyword, page: 1, pages: first.pages,
+        count: first.count, last_number: first.last_number
+      });
+    });
+    const independent = libraryKind === 'collection';
+    const remove = $('delete-list');
+    remove.replaceChildren(icon('trash'), independent ? '删除歌单' : '清空歌单');
+    remove.title = (independent ? '删除' : '清空') + '「' + selected.name + '」及全部 ' + result.count + ' 首曲目';
+    remove.onclick = () => run('library', async () => {
+      const name = selected.name;
+      await writeLibrary(independent ? 'delete_collection' : 'clear_session', {
+        playlist_id: list.playlist_id, expected_count: result.count, expected_last: result.last_number
+      });
+      if (matchesTarget(list)) setTarget(null);
+      await renderSessions(sessionPage.page, sessionPage.query);
+      libraryNotice('已' + (independent ? '删除独立歌单' : '清空会话歌单') + '「' + name + '」。');
+    });
+    if (result.items.length) $('tracks').replaceChildren(songTable(result.items, false));
+    else empty($('tracks'), 'search', keyword ? '没有符合条件的曲目' : '歌单还是空的', keyword ? '' : '点击「添加歌曲」开始搜歌。');
+    pager($('track-pages'), result, '首', p => run('library', () => renderTracks(p, trackPage.query)));
+  } catch (error) {
+    empty($('tracks'), 'list', '无法读取曲目', '请刷新歌单后重试。');
+    throw error;
+  }
+}
+function listButton(item, click) {
+  const entry = button('', 'row session', click);
+  entry.append(icon(item.kind === 'collection' ? 'list' : item.kind), node('span', '', item.name), node('small', '', item.count + ' 首'));
+  return entry;
+}
+function sessionButton(item) {
+  const entry = listButton(item, () => run('library', async () => {
+    libraryNotice();
+    for (const el of $('sessions').children) el.setAttribute('aria-current', String(el === entry));
+    selected = item;
+    await renderTracks(1, '');
+  }));
+  entry.setAttribute('aria-current', String(selected?.id === item.id));
+  return entry;
+}
+async function renderSessions(page, keyword, previous = null) {
+  const independent = libraryKind === 'collection';
+  switchSegment('library-kind', libraryKind);
+  $('library-help').textContent = independent
+    ? '独立歌单由控制台管理，不会出现在聊天会话中。'
+    : '与群聊和私聊共用歌单。WebUI 可移除曲目或清空整张歌单，操作会同步到聊天。';
+  $('session-filter').placeholder = independent ? '搜索独立歌单' : '群名或私聊名称';
+  if (!previous) clearTracks();
+  $('session-pages').replaceChildren();
+  empty($('sessions'), 'list', '正在读取歌单…');
+  let result;
+  try {
+    result = await request('playlists', { kind: libraryKind, query: keyword, page });
+    if (result.error) throw new Error(result.error);
+  } catch (error) {
+    libraryReady = false;
+    clearTracks();
+    empty($('sessions'), 'group', '无法读取歌单');
+    throw error;
+  }
+  libraryReady = true;
+  sessionPage.page = result.page;
+  sessionPage.query = $('session-filter').value = keyword;
+  selected = result.items.find(item => item.id === previous?.id);
+  if (!selected) clearTracks();
+  if (result.items.length) $('sessions').replaceChildren(...result.items.map(sessionButton));
+  else empty($('sessions'), 'list', keyword ? '没有匹配的歌单' : independent ? '还没有独立歌单' : '还没有会话歌单');
+  pager($('session-pages'), result, '张', p => loadSessions(p));
+  if (selected) await renderTracks(trackPage.page, trackPage.query);
+}
+function loadSessions(page, keyword = sessionPage.query, preserve = false) {
+  run('library', () => {
+    libraryNotice();
+    return renderSessions(page, keyword, preserve ? selected : null);
+  });
+}
+function matchesTarget(list) {
+  return addTarget?.kind === list.kind && addTarget.id === list.playlist_id;
+}
+async function writeLibrary(name, args) {
+  const result = await request(name, args, true);
+  if (result.error) throw new Error(result.error);
+  return result;
+}
+function removeSong(list, song) {
+  run('library', async () => {
+    await writeLibrary('remove_track', { ...list, number: song.number });
+    const last = list.kind === 'session' && selected.count === 1;
+    if (last && matchesTarget(list)) setTarget(null);
+    await renderSessions(sessionPage.page, sessionPage.query, last ? null : selected);
+    libraryNotice('已移除「' + song.title + '」。');
+  });
+}
+for (const el of $('library-kind').children) {
+  el.onclick = () => {
+    libraryKind = el.dataset.kind;
+    $('library-create').replaceChildren();
+    loadSessions(1, '');
+  };
+}
+$('add-song').onclick = () => {
+  setTarget({ name: selected.name, id: selected.id, kind: libraryKind });
+  resetPreview();
+  activate('preview');
+  $('keyword').focus();
+};
+$('clear-target').onclick = () => setTarget(null);
+
+function createForm(inPicker) {
+  const container = $(inPicker ? 'picker-create' : 'library-create');
+  const form = node('div', 'row spread create-form');
+  const name = node('input', 'maibot-input');
+  name.type = 'text';
+  name.maxLength = 60;
+  name.placeholder = '输入独立歌单名称';
+  name.id = inPicker ? 'new-target-name' : 'new-list-name';
+  const label = node('label', '', '新建独立歌单');
+  label.htmlFor = name.id;
+  const submit = button(inPicker ? '创建并加入' : '创建', 'maibot-button maibot-button-primary', () => {
+    if (!name.value.trim()) return name.focus();
+    run(inPicker ? 'preview' : 'library', async () => {
+      const item = await writeLibrary('create_playlist', { name: name.value.trim() });
+      container.replaceChildren();
+      libraryReady = false;
+      if (inPicker) {
+        try {
+          await addSong(pickedSong, { collection_id: item.id });
+        } catch (error) {
+          await loadChoices(1, '');
+          throw new Error('已创建「' + item.name + '」，加歌失败。' + error.message);
+        }
+      } else {
+        libraryKind = 'collection';
+        clearTracks();
+        await renderSessions(1, '', item);
+        libraryNotice('已创建独立歌单「' + item.name + '」。');
+      }
+    });
+  });
+  const cancel = button('取消', 'maibot-button', () => container.replaceChildren());
+  name.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) submit.click();
+    if (event.key === 'Escape') cancel.click();
+  };
+  form.append(label, name, submit, cancel);
+  container.replaceChildren(form);
+  name.focus();
+}
+$('new-list').onclick = () => createForm(false);
+$('new-target').onclick = () => createForm(true);
+function closePicker() {
+  pickedSong = null;
+  $('picker').hidden = true;
+  $('picker-create').replaceChildren();
+  $('choices').replaceChildren();
+  $('results').hidden = false;
+  $('preview-note').hidden = !$('results').querySelector('table');
+}
+$('back-results').onclick = () => {
+  closePicker();
+  showError('preview', '');
+};
+async function addSong(song, destination) {
+  const result = await writeLibrary('add_track', { ref: song.ref, ...destination });
+  libraryReady = false;
+  closePicker();
+  const note = $('added-note');
+  const message = '「' + song.title + '」' + (result.added ? '已加入' : '已在') + '「' + result.name + '」 · #' + result.number;
+  note.replaceChildren(node('span', '', message), button('查看歌单', '', () => {
+    if ($('library').querySelector('fieldset').disabled) return;
+    libraryKind = result.kind === 'collection' ? 'collection' : 'session';
+    clearTracks();
+    libraryReady = true;
+    activate('library');
+    run('library', async () => {
+      libraryNotice();
+      await renderSessions(1, result.name.slice(0, 100), result);
+      if (!selected) {
+        selected = result;
+        await renderTracks(1, '');
+      }
+    });
+  }));
+  note.hidden = false;
+  note.scrollIntoView({ block: 'nearest' });
+}
+async function loadChoices(page, keyword) {
+  const independent = pickerKind === 'collection';
+  switchSegment('picker-kind', pickerKind);
+  $('picker-filter').placeholder = independent ? '搜索独立歌单' : '群名或私聊名称';
+  $('picker-filter').value = keyword;
+  $('picker-help').textContent = independent ? '选择歌单即可加入。' : '选择会话即可加入。首次添加会自动创建歌单，不会发送消息。';
+  $('new-target').hidden = !independent;
+  $('choice-pages').replaceChildren();
+  empty($('choices'), 'list', '正在读取…');
+  const result = await request('playlists', { kind: pickerKind, query: keyword, page });
+  if (result.error) {
+    $('choices').replaceChildren();
+    throw new Error(result.error);
+  }
+  const choices = result.items.map(item => {
+    const destination = independent ? { collection_id: item.id } : { target: item.target };
+    const entry = listButton(item, () => run('preview', () => addSong(pickedSong, destination)));
+    entry.append(icon('plus'));
+    return entry;
+  });
+  if (choices.length) $('choices').replaceChildren(...choices);
+  else empty($('choices'), 'list', keyword ? '没有匹配的结果' : independent ? '还没有独立歌单，可以新建一张' : '暂无可用会话');
+  pager($('choice-pages'), result, independent ? '张' : '个会话', p => run('preview', () => loadChoices(p, keyword)));
+}
+function chooseTarget(song) {
+  run('preview', async () => {
+    $('added-note').hidden = true;
+    if (addTarget) {
+      const destination = addTarget.kind === 'collection' ? { collection_id: addTarget.id } : { playlist_id: addTarget.id };
+      return addSong(song, destination);
+    }
+    pickedSong = song;
+    $('picker-title').textContent = '将「' + song.title + '」加入歌单';
+    $('picker').hidden = false;
+    $('results').hidden = $('preview-note').hidden = true;
+    await loadChoices(1, '');
+    $('picker').scrollIntoView({ block: 'nearest' });
+  });
+}
+for (const el of $('picker-kind').children) {
+  el.onclick = () => run('preview', () => {
+    $('picker-create').replaceChildren();
+    pickerKind = el.dataset.kind;
+    return loadChoices(1, '');
+  });
+}
+// 早期 WebUI 的隔离页面不允许原生表单提交，按钮和回车都直接走查询接口。
+function onSearch(id, submit) {
+  const trigger = $(id).querySelector('button');
+  trigger.onclick = submit;
+  $(id).querySelector('input').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      trigger.click();
+    }
+  };
+}
+onSearch('session-form', () => loadSessions(1, $('session-filter').value.trim()));
+onSearch('picker-form', () => run('preview', () => loadChoices(1, $('picker-filter').value.trim())));
+onSearch('track-form', () => {
+  if (selected) run('library', () => renderTracks(1, $('track-filter').value.trim()));
+});
+$('reload-library').onclick = () => loadSessions(sessionPage.page, sessionPage.query, true);
+
+function resetPreview() {
+  showError('preview', '');
+  closePicker();
+  $('added-note').hidden = true;
+  $('preview-note').hidden = true;
+  empty($('results'), 'headphones', '输入歌名或歌手开始搜索', '点击播放按钮在线试听，点击 ＋ 加入歌单。');
+}
+$('source').onchange = resetPreview;
+onSearch('preview-form', () => {
+  const keyword = $('keyword').value.trim();
+  if (!keyword) {
+    $('keyword').focus();
+    showError('preview', '请输入歌名或歌手。');
+    return;
+  }
+  run('preview', async () => {
+    const platform = $('source').value;
+    const version = previewRevision;
+    closePicker();
+    $('added-note').hidden = true;
+    $('preview-note').hidden = true;
+    empty($('results'), 'search', '正在搜索…');
+    try {
+      const result = await request('preview', { query: keyword, platform }, true);
+      if (version && version !== previewRevision) return;
+      if (!result.items.length) {
+        empty($('results'), 'search', '没有可预览的曲目', result.error);
+        return;
+      }
+      $('preview-note').textContent = '「' + keyword + '」 · ' + names.get(platform) + ' · ' + result.items.length + ' 首候选';
+      $('preview-note').hidden = false;
+      $('results').replaceChildren(songTable(result.items, true));
+    } catch (error) {
+      if (version && version !== previewRevision) return;
+      empty($('results'), 'search', '未能完成搜索');
+      throw error;
+    }
+  });
+});
+resetPreview();
+maibot.ready.then(() => loadStatus());
+</script>
+</body>
+</html>

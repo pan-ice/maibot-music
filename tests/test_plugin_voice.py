@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Dict
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -143,7 +145,7 @@ async def test_unexpected_search_error_keeps_traceback_logging() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_search_protocol_errors_log_reasons_without_traceback() -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
@@ -176,7 +178,7 @@ async def test_tool_search_protocol_errors_log_reasons_without_traceback() -> No
 
 @pytest.mark.asyncio
 async def test_music_card_search_protocol_error_logs_reason_without_traceback() -> None:
-    plugin = object.__new__(MusicPlugin)
+    plugin = MusicPlugin()
     error_log = types.SimpleNamespace(error=Mock(), exception=Mock())
     plugin._error_log = error_log
     plugin._plugin_config_instance = types.SimpleNamespace(
@@ -251,8 +253,8 @@ async def test_on_load_uses_plugin_data_dir_for_error_log(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    plugin = object.__new__(MusicPlugin)
-    plugin._error_log = None
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = plugin_module.MusicPluginConfig()
     plugin._start_audio_cache = AsyncMock()
     plugin._ctx = types.SimpleNamespace(
         paths=types.SimpleNamespace(data_dir=tmp_path),
@@ -549,11 +551,50 @@ async def test_cache_reload_failure_releases_waiters_and_can_recover(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reload_config", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_incomplete_login_startup_releases_media_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reload_config: bool, cancel: bool,
+) -> None:
+    plugin = MusicPlugin()
+    plugin._plugin_config_instance = plugin_module.MusicPluginConfig()
+    plugin._ctx = types.SimpleNamespace(paths=types.SimpleNamespace(data_dir=tmp_path), logger=Mock())
+    if reload_config:
+        await plugin.on_load()
+    plugin.config.music.play_mode = "voice"
+    plugin.config.music.voice_source = "local"
+    cache = types.SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(plugin_module, "MusicAudioCache", Mock(return_value=cache))
+    client = types.SimpleNamespace(close=AsyncMock())
+    failure = asyncio.CancelledError if cancel else RuntimeError
+
+    async def fail_after_starting_client() -> None:
+        plugin._api = client
+        raise failure("续期初始化中断")
+
+    plugin._start_login_refresh = fail_after_starting_client
+    try:
+        with pytest.raises(failure, match="续期初始化中断"):
+            if reload_config:
+                await plugin.on_config_update("self", {}, "2")
+            else:
+                await plugin.on_load()
+        cache.close.assert_awaited_once()
+        client.close.assert_awaited_once()
+        assert plugin._api is plugin._cache_cleanup_task is plugin._audio_cache is None
+        assert (plugin._error_log is not None) == reload_config
+    finally:
+        await plugin.on_unload()
+
+
+@pytest.mark.asyncio
 async def test_hook_deadline_continues_without_leaving_a_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = _make_card_plugin(None)
     timeout_ms = plugin.handle_music_url_parse.__maibot_component_info__.timeout_ms
-    assert plugin.config.music.cache_download_timeout_seconds * 2 < plugin_module._AUTO_PARSE_BUDGET_SECONDS < timeout_ms / 1000
-    monkeypatch.setattr(plugin_module, "_AUTO_PARSE_BUDGET_SECONDS", 0)
+    assert plugin_module._AUTO_PARSE_BUDGET_SECONDS == 20
+    assert 20_000 < timeout_ms < 30_000
+    assert plugin.config.music.cache_download_timeout_seconds == 30
+    monkeypatch.setattr(plugin_module, "_AUTO_PARSE_BUDGET_SECONDS", 0.01)
     finished = asyncio.Event()
 
     async def send(*args: object) -> None:
@@ -566,6 +607,105 @@ async def test_hook_deadline_continues_without_leaving_a_sender(monkeypatch: pyt
     message = {"session_id": "one", "processed_plain_text": "https://music.163.com/song?id=123"}
     assert await asyncio.wait_for(plugin.handle_music_url_parse(message=message), 1) == {"action": "continue"}
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_auto_parse_counts_host_processing_time_but_ignores_platform_timestamp() -> None:
+    plugin = _make_card_plugin(None)
+    plugin._send_song = AsyncMock(return_value=True)
+    message = {"session_id": "one", "processed_plain_text": "https://music.163.com/song?id=123", "timestamp": "1"}
+    message["received_at"] = (datetime.now() - timedelta(seconds=21)).isoformat()
+    assert await plugin.handle_music_url_parse(message=message) == {"action": "continue"}
+    plugin._send_song.assert_not_awaited()
+    message["received_at"] = datetime.now().isoformat()
+    assert await plugin.handle_music_url_parse(message=message) == {"action": "abort"}
+    plugin._send_song.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_explicit_music_command_does_not_use_auto_parse_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = _make_card_plugin(None)
+    monkeypatch.setattr(plugin_module, "_AUTO_PARSE_BUDGET_SECONDS", 0)
+
+    async def send(*args: object, **kwargs: object) -> bool:
+        await asyncio.sleep(0)
+        return True
+
+    plugin._send_song = AsyncMock(side_effect=send)
+    text = "/点歌 https://music.163.com/song?id=123"
+    assert await plugin.handle_music_url_parse(message={"session_id": "one", "processed_plain_text": text}) == {"action": "continue"}
+    sent, _, consumed = await plugin.handle_music_command(stream_id="one", text=text)
+    assert sent and consumed
+    plugin._send_song.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "rendered_prefix", "explicit"),
+    [
+        ("bot", "  @麦 麦 \n", True),
+        ("bot", "@麦 麦 @麦 麦 ", True),
+        ("", "  \t", True),
+        ("other", "@麦 麦 ", False),
+        ("bot", "@不同名字 ", False),
+        ("bot", "@麦 麦", False),
+        ("", "@麦 麦 ", False),
+    ],
+)
+async def test_auto_parse_respects_host_directed_commands(target: str, rendered_prefix: str, explicit: bool) -> None:
+    plugin = _make_card_plugin(None)
+    command = "/点歌 https://music.163.com/song?id=123"
+    mention = {"type": "at", "data": {
+        "target_user_id": target, "target_user_cardname": "麦 麦", "target_user_nickname": "麦麦",
+    }}
+    segments = [{"type": "text", "data": "  "}]
+    if target:
+        segments.extend([mention] * rendered_prefix.count("@"))
+    segments.append({"type": "text", "data": (" " if target else rendered_prefix) + command})
+    message = {
+        "session_id": "one", "account_id": "bot", "raw_message": segments,
+        "processed_plain_text": rendered_prefix + command,
+    }
+    result = await plugin.handle_music_url_parse(message=message)
+    if explicit:
+        assert result == {"action": "continue"}
+        plugin.ctx.send.custom.assert_not_awaited()
+        sent, _, consumed = await plugin.handle_music_command(stream_id="one", text=command)
+        assert sent and consumed
+    else:
+        assert result == {"action": "abort"}
+    plugin.ctx.send.custom.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_hook_deadline_preserves_confirmed_delivery_during_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = _make_card_plugin(None)
+    plugin._playlist = types.SimpleNamespace(store=types.SimpleNamespace(remember=Mock()))
+    monkeypatch.setattr(plugin_module, "_AUTO_PARSE_BUDGET_SECONDS", 0.05)
+
+    async def send(kind: str, payload: Dict[str, str], stream_id: str, **options: object) -> Dict[str, object]:
+        assert options["return_details"] is True
+        if stream_id == "pending":
+            await asyncio.Event().wait()
+        return {"sent": True, "message_id": "receipt"}
+
+    async def slow_registration(*args: object) -> None:
+        await asyncio.Event().wait()
+
+    plugin.ctx.send.custom.side_effect = send
+    registration = AsyncMock(side_effect=slow_registration)
+    monkeypatch.setattr(plugin_module.asyncio, "to_thread", registration)
+    hooks = asyncio.gather(*(
+        plugin.handle_music_url_parse(message={
+            "session_id": stream_id, "processed_plain_text": "https://music.163.com/song?id=123",
+        }) for stream_id in ("pending", "confirmed")
+    ))
+    pending, confirmed = await asyncio.wait_for(hooks, timeout=1)
+    registration.assert_awaited_once()
+    assert registration.await_args.args[:3] == (plugin._playlist.store.remember, "confirmed", "receipt")
+    assert plugin.ctx.send.custom.await_count == 2
+    assert pending == {"action": "continue"}
+    assert confirmed == {"action": "abort"}
 
 
 @pytest.mark.asyncio

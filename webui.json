@@ -1,0 +1,185 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages", "structured_arguments"],
+  "pages": [
+    {
+      "id": "music-console",
+      "title": "音乐控制台",
+      "icon": "list",
+      "mode": "custom",
+      "entry": "webui.html",
+      "actions": {
+        "preview": {
+          "api": "music_console_preview",
+          "parameters": {
+            "query": {"type": "string", "required": true, "max_length": 100},
+            "platform": {"type": "string", "choices": ["auto", "163", "qq", "kugou", "bilibili"]}
+          }
+        },
+        "create_playlist": {
+          "api": "music_console_create_playlist",
+          "parameters": {"name": {"type": "string", "required": true, "max_length": 60}}
+        },
+        "add_track": {
+          "api": "music_console_add_track",
+          "parameters": {
+            "ref": {"type": "string", "required": true, "max_length": 32},
+            "target": {"type": "string", "max_length": 64},
+            "collection_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "playlist_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+          }
+        },
+        "remove_track": {
+          "api": "music_console_remove_track",
+          "confirmation": "确认从当前歌单移除这首歌？若为会话歌单，聊天中也会同步移除。",
+          "parameters": {
+            "kind": {"type": "string", "required": true, "choices": ["session", "collection"]},
+            "playlist_id": {"type": "integer", "required": true, "minimum": 1, "maximum": 9007199254740991},
+            "number": {"type": "integer", "required": true, "minimum": 1, "maximum": 9007199254740991}
+          }
+        },
+        "delete_collection": {
+          "api": "music_console_delete_collection",
+          "confirmation": "确认删除这张独立歌单及其中的全部曲目？此操作无法撤销。",
+          "parameters": {
+            "playlist_id": {"type": "integer", "required": true, "minimum": 1, "maximum": 9007199254740991},
+            "expected_count": {"type": "integer", "required": true, "minimum": 0, "maximum": 2000},
+            "expected_last": {"type": "integer", "required": true, "minimum": 0, "maximum": 9007199254740991}
+          }
+        },
+        "clear_session": {
+          "api": "music_console_clear_session",
+          "confirmation": "确认清空该会话的整张歌单？包含当前筛选未显示的曲目。会话内所有人都会受到影响，操作无法撤销。",
+          "parameters": {
+            "playlist_id": {"type": "integer", "required": true, "minimum": 1, "maximum": 9007199254740991},
+            "expected_count": {"type": "integer", "required": true, "minimum": 1, "maximum": 2000},
+            "expected_last": {"type": "integer", "required": true, "minimum": 1, "maximum": 9007199254740991}
+          }
+        },
+        "listen": {
+          "api": "music_console_listen",
+          "parameters": {
+            "ref": {"type": "string", "max_length": 32},
+            "kind": {"type": "string", "choices": ["session", "collection"]},
+            "playlist_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "number": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+          }
+        },
+        "stop": {
+          "api": "music_console_stop",
+          "parameters": {"ticket": {"type": "string", "required": true, "max_length": 32}}
+        },
+        "save_settings": {
+          "api": "music_console_save_settings",
+          "confirmation": "确认保存音乐插件设置？更改将同步到插件配置页，重载时会重置搜索结果和试听任务。",
+          "parameters": {
+            "revision": {"type": "string", "required": true, "max_length": 32},
+            "fields": {
+              "type": "object", "required": true,
+              "properties": {
+                "platform_priority": {
+                  "type": "array", "max_items": 4,
+                  "items": {"type": "string", "choices": ["163", "qq", "kugou", "bilibili"]}
+                },
+                "command_prefix": {"type": "string", "max_length": 1},
+                "auto_parse_url": {"type": "boolean"},
+                "auto_parse_bilibili_url": {"type": "boolean"},
+                "auto_parse_card": {"type": "boolean"},
+                "search_limit": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "search_sort_strategy": {"type": "string", "choices": ["default", "original", "album", "original_album"]},
+                "preferred_artists": {"type": "array", "items": {"type": "string"}},
+                "artist_aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {"type": "string", "required": true},
+                      "aliases": {"type": "array", "required": true, "items": {"type": "string"}}
+                    }
+                  }
+                },
+                "fuzzy_artist_matching": {"type": "boolean"},
+                "auto_select_first": {"type": "boolean"},
+                "llm_select_song": {"type": "boolean"},
+                "play_mode": {"type": "string", "choices": ["card", "voice", "file"]},
+                "voice_source": {"type": "string", "choices": ["local", "remote"]},
+                "cache_storage_dir": {"type": "string"},
+                "cache_napcat_dir": {"type": "string"},
+                "cache_max_size_mb": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "cache_expire_hours": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "cache_cleanup_interval_hours": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "cache_max_file_size_mb": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "cache_download_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "bilibili_output_mode": {"type": "string", "choices": ["inherit", "voice", "file", "video"]},
+                "netease_auto_refresh": {"type": "boolean"},
+                "qq_auto_refresh": {"type": "boolean"},
+                "kugou_auto_refresh": {"type": "boolean"},
+                "bilibili_auto_refresh": {"type": "boolean"}
+              }
+            }
+          }
+        },
+        "save_credentials": {
+          "api": "music_console_save_credentials",
+          "confirmation": "确认将本次填写的凭证保存到音乐插件配置？更换登录时，该平台未填写的旧续期字段将被清除。",
+          "parameters": {
+            "revision": {"type": "string", "required": true, "max_length": 32},
+            "platform": {"type": "string", "required": true, "choices": ["163", "qq", "kugou", "bilibili"]},
+            "mode": {"type": "string", "required": true, "choices": ["replace", "supplement"]},
+            "fields": {
+              "type": "object", "required": true,
+              "properties": {
+                "MUSIC_U": {"type": "string", "max_length": 8192},
+                "csrf_token": {"type": "string", "max_length": 8192},
+                "uin": {"type": "string", "max_length": 32},
+                "qqmusic_key": {"type": "string", "max_length": 8192},
+                "refresh_key": {"type": "string", "max_length": 8192},
+                "refresh_token": {"type": "string", "max_length": 8192},
+                "openid": {"type": "string", "max_length": 8192},
+                "unionid": {"type": "string", "max_length": 8192},
+                "access_token": {"type": "string", "max_length": 8192},
+                "login_type": {"type": "string", "max_length": 3},
+                "expired_at": {"type": "string", "max_length": 19},
+                "KuGoo": {"type": "string", "max_length": 8192},
+                "kg_mid": {"type": "string", "max_length": 8192},
+                "kg_dfid": {"type": "string", "max_length": 8192},
+                "sessdata": {"type": "string", "max_length": 8192},
+                "bili_jct": {"type": "string", "max_length": 8192},
+                "ac_time_value": {"type": "string", "max_length": 8192},
+                "dedeuserid": {"type": "string", "max_length": 32}
+              }
+            }
+          }
+        }
+      },
+      "queries": {
+        "status": {"api": "music_console_status"},
+        "settings": {"api": "music_console_settings"},
+        "audio": {
+          "api": "music_console_audio",
+          "parameters": {
+            "ticket": {"type": "string", "required": true, "max_length": 32},
+            "offset": {"type": "integer", "required": true, "minimum": 0, "maximum": 52428800}
+          }
+        },
+        "playlists": {
+          "api": "music_console_playlists",
+          "parameters": {
+            "kind": {"type": "string", "choices": ["session", "collection", "destinations"]},
+            "query": {"type": "string", "max_length": 100},
+            "page": {"type": "integer", "minimum": 1, "maximum": 1000000}
+          }
+        },
+        "tracks": {
+          "api": "music_console_tracks",
+          "parameters": {
+            "kind": {"type": "string", "choices": ["session", "collection"]},
+            "playlist_id": {"type": "integer", "required": true, "minimum": 1, "maximum": 9007199254740991},
+            "query": {"type": "string", "max_length": 100},
+            "page": {"type": "integer", "minimum": 1, "maximum": 1000000}
+          }
+        }
+      }
+    }
+  ]
+}

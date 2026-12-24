@@ -119,21 +119,34 @@ class _Recording:
 class KugouPlayback:
     def __init__(self, client: httpx.AsyncClient, cookies: Mapping[str, str]) -> None:
         self._client = client
+        self.update_cookies(cookies)
+
+    def update_cookies(self, cookies: Mapping[str, str]) -> None:
         self._cookie = ""
         if cookies.get("KuGoo"):
             self._cookie = "; ".join(f"{name}={cookies[name]}" for name in KUGOU_COOKIE_NAMES if cookies.get(name))
 
+    async def _recording(self, song_id: str) -> _Recording:
+        page = public_song_page("kugou", song_id)
+        if not page:
+            raise MusicPlaybackError("酷狗需要有效的单曲标识。")
+        kind, identifier = song_id.split(":")
+        if kind in {"slug", "mixsong"}:
+            return _Recording.from_share(await self._read(page, "酷狗分享页"), kind, identifier)
+        return _Recording(kind.upper(), identifier)
+
+    async def recording_id(self, song_id: str) -> str:
+        """歌单按文件哈希和专辑编号查重，只读取公开分享页，不申请播放授权。"""
+        recording = await self._recording(song_id)
+        if recording.album_id == "0":
+            # 缺少专辑编号时，同一音频文件可能属于不同专辑。
+            return song_id
+        return f"{recording.file_hash}:{recording.album_id}"
+
     async def resolve(self, song_id: str) -> KugouAudio:
         if not self._cookie:
             raise MusicPlaybackError("请先填写酷狗音乐的登录凭证（KuGoo），再发送酷狗语音或可播卡。")
-        page = public_song_page("kugou", song_id)
-        if not page:
-            raise MusicPlaybackError("酷狗播放需要有效的单曲标识。")
-        kind, identifier = song_id.split(":")
-        if kind in {"slug", "mixsong"}:
-            recording = _Recording.from_share(await self._read(page, "酷狗分享页"), kind, identifier)
-        else:
-            recording = _Recording(kind.upper(), identifier)
+        recording = await self._recording(song_id)
         params = {"cmd": "playInfo", "hash": recording.file_hash, "album_id": recording.album_id}
         return recording.audio(await self._read(_PLAY_INFO, "酷狗播放接口", params=params))
 

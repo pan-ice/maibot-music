@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, asynccontextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import AsyncIterator, Callable, Dict, Literal, ParamSpec, Tuple, TypeVar
 from urllib.parse import urljoin
 
 import asyncio
 import hashlib
+import httpx
 import os
 import re
 import time
-
-import httpx
 
 from .platforms import M4A_PLATFORMS, PUBLIC_PLATFORMS
 from .url_parser import is_public_media_url, kugou_audio_format, public_song_page
@@ -56,7 +57,8 @@ async def _run_disk_io(
     operation: Callable[_DiskArgs, _DiskResult], *args: _DiskArgs.args, **kwargs: _DiskArgs.kwargs,
 ) -> _DiskResult:
     """在线程中执行文件操作，取消时先等待在途操作结束。"""
-    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    # Runner 卸载时会逐个取消插件创建的 Task。直接等待执行器的 Future，避免丢失线程的完成信号。
+    worker = asyncio.get_running_loop().run_in_executor(None, copy_context().run, partial(operation, *args, **kwargs))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
@@ -71,6 +73,10 @@ async def _run_disk_io(
 
 class AudioCacheError(Exception):
     """音频缓存操作失败。"""
+
+
+class MediaSizeLimitError(AudioCacheError):
+    """媒体的声明大小或实际下载字节数超出了本次下载的限制。"""
 
 
 class _MediaCDNError(AudioCacheError):
@@ -289,7 +295,7 @@ class MusicAudioCache:
                 response.raise_for_status()
                 expected_length = None
                 identity = response.headers.get("content-encoding", "identity").strip().lower() == "identity"
-                if is_public_media and response.status_code == 206:
+                if response.status_code == 206:
                     content_range = response.headers.get("content-range", "")
                     requested_range = re.fullmatch(r"bytes 0-([0-9]+)/([0-9]+)", content_range)
                     if not identity or not requested_range or int(requested_range[1]) + 1 != int(requested_range[2]):
@@ -297,7 +303,7 @@ class MusicAudioCache:
                         raise _MediaCDNError(f"{media_label} CDN 未返回完整{media_item}")
                     expected_length = int(requested_range[2])
                     if expected_length > self.max_file_size_bytes:
-                        raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                        raise MediaSizeLimitError(f"{media_label}文件超过缓存单文件大小限制")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type and content_type not in _MEDIA_CONTENT_TYPES[media_format]:
                     raise _MediaCDNError(f"{media_label}响应不是 {media_format.upper()} 媒体")
@@ -311,7 +317,7 @@ class MusicAudioCache:
                     if declared_size < 0 or (expected_length is not None and expected_length != declared_size):
                         raise _MediaCDNError(f"{media_label} CDN 响应长度不一致")
                     if declared_size > self.max_file_size_bytes:
-                        raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                        raise MediaSizeLimitError(f"{media_label}文件超过缓存单文件大小限制")
                     if identity:
                         expected_length = declared_size
                     if (identity and expected_hash and response.headers.get("etag", "").lower() == f'"{expected_hash}"'
@@ -331,7 +337,7 @@ class MusicAudioCache:
                             continue
                         total_size += len(chunk)
                         if total_size > self.max_file_size_bytes:
-                            raise AudioCacheError(f"{media_label}文件超过缓存单文件大小限制")
+                            raise MediaSizeLimitError(f"{media_label}文件超过缓存单文件大小限制")
                         if digest is not None:
                             digest.update(chunk)
                         await _run_disk_io(file.write, chunk)
@@ -360,16 +366,18 @@ class MusicAudioCache:
     def _cleanup_sync(self) -> None:
         now = time.time()
         for path in self.storage_dir.iterdir():
+            # 切换共享目录时只清理插件命名的缓存，不能将其他下载任务、歌曲或链接当作缓存。
+            partial = path.name.endswith(".part")
+            if not self._has_cache_media_filename(path.with_suffix("") if partial else path):
+                continue
             if path.is_symlink():
                 path.unlink(missing_ok=True)
                 continue
             if not path.is_file():
                 continue
-            if path.name.endswith(".part"):
+            if partial:
                 if now - path.stat().st_mtime > 3600:
                     path.unlink(missing_ok=True)
-                continue
-            if not self._has_cache_media_filename(path):
                 continue
             if path.absolute() in self._active_paths:
                 continue
@@ -413,7 +421,7 @@ class MusicAudioCache:
     def _has_cache_media_filename(path: Path) -> bool:
         suffix = path.suffix.lower()
         return (
-            suffix == ".mp3"
+            (suffix == ".mp3" and path.name.startswith(("163_", "qq_", "kugou_")))
             or (suffix == ".m4a" and path.name.startswith(_M4A_CACHE_PREFIXES))
             or (suffix == ".mp4" and path.name.startswith("bilibili_"))
         )
